@@ -198,6 +198,12 @@ def select_3d_config(
     num_segments = 0
     attn_stages = 2
     arch = get_arch()
+    if arch.name == "gfx1201":
+        # RDNA4 exposes 64 KiB LDS per workgroup. The two-stage wide-head
+        # kernel can require 65,792 bytes once long-context split-K decode is
+        # selected, which fails at launch. The gfx1201 schedule was tuned with
+        # one stage and stays below the hardware limit.
+        attn_stages = 1
     tuned_gfx1201 = arch.name == "gfx1201" and head_size == 256 and (
         all_decode or short_query
     )

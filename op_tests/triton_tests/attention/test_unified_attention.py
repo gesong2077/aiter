@@ -83,6 +83,7 @@ def test_gfx1201_qwen_decode_config() -> None:
         all_decode=True,
     )
     assert attn_config["num_warps"] == 4
+    assert attn_config["num_stages"] == 1
     assert attn_config["NUM_SEGMENTS_PER_SEQ"] == 64
     assert reduce_config["num_warps"] == 2
 
@@ -93,6 +94,7 @@ def test_gfx1201_qwen_decode_config() -> None:
         short_query=True,
     )
     assert short_config["num_warps"] == 4
+    assert short_config["num_stages"] == 1
     assert short_config["NUM_SEGMENTS_PER_SEQ"] == 16
     assert short_reduce_config["NUM_SEGMENTS_PER_SEQ"] == 16
 
