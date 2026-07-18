@@ -43,7 +43,23 @@ def getLogger():
         logger.addHandler(console_handler)
         logger.propagate = False
 
-        if hasattr(torch._dynamo.config, "ignore_logger_methods"):
+        ignored_logger_methods = (
+            logging.Logger.info,
+            logging.Logger.warning,
+            logging.Logger.debug,
+            logger.warning,
+            logger.info,
+            logger.debug,
+        )
+        if hasattr(torch._dynamo.config, "ignore_logging_functions"):
+            # PyTorch 2.11 renamed ignore_logger_methods to this canonical
+            # set.  Update it in place so importing AITER does not replace the
+            # declared set with a tuple or discard entries installed by other
+            # libraries.
+            torch._dynamo.config.ignore_logging_functions.update(
+                ignored_logger_methods
+            )
+        elif hasattr(torch._dynamo.config, "ignore_logger_methods"):
             torch._dynamo.config.ignore_logger_methods = (
                 logging.Logger.info,
                 logging.Logger.warning,

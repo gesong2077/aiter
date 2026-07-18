@@ -1,9 +1,11 @@
 # The kernels in this file are adapted from vLLM:
 # https://github.com/vllm-project/vllm/blob/main/vllm/attention/ops/triton_unified_attention.py
-import triton
-import torch
-from aiter.ops.triton.utils.device_info import get_num_sms
 import math
+import os
+
+import torch
+import triton
+from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     kernel_unified_attention_2d,
     kernel_unified_attention_3d,
@@ -42,6 +44,34 @@ DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250",)
 WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
 WAPR_SIZE_LOG2 = int(math.log2(WARP_SIZE))
+
+_GFX1201_DECODE_SPLIT_CU_MULTIPLIER = int(
+    os.getenv("AITER_GFX1201_DECODE_SPLIT_CU_MULTIPLIER", "4")
+)
+if _GFX1201_DECODE_SPLIT_CU_MULTIPLIER not in (1, 2, 4):
+    raise ValueError(
+        "AITER_GFX1201_DECODE_SPLIT_CU_MULTIPLIER must be one of 1, 2, or 4"
+    )
+
+_GFX1201_DECODE_2D_MAX_SEQLEN = int(
+    os.getenv("AITER_GFX1201_DECODE_2D_MAX_SEQLEN", "2816")
+)
+if _GFX1201_DECODE_2D_MAX_SEQLEN < 512:
+    raise ValueError("AITER_GFX1201_DECODE_2D_MAX_SEQLEN must be at least 512")
+
+_GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER = int(
+    os.getenv("AITER_GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER", "2")
+)
+if _GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER not in (1, 2, 4):
+    raise ValueError(
+        "AITER_GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER must be one of 1, 2, or 4"
+    )
+
+_GFX1201_SHORT_QUERY_ATTN_WARPS = int(
+    os.getenv("AITER_GFX1201_SHORT_QUERY_ATTN_WARPS", "4")
+)
+if _GFX1201_SHORT_QUERY_ATTN_WARPS not in (2, 4, 8):
+    raise ValueError("AITER_GFX1201_SHORT_QUERY_ATTN_WARPS must be 2, 4, or 8")
 
 
 def is_2d_gluon_available(
@@ -91,7 +121,12 @@ def select_2d_config(
     else:
         # to not have masking when loading KV
         TILE_SIZE = min(64, triton.next_power_of_2(block_size))
-        if arch.is_rdna:
+        if arch.name == "gfx1201" and head_size == 256:
+            # Qwen decode exposes too few workgroups for its 256-wide heads;
+            # eight warps improve workgroup-level parallelism on RDNA4.
+            num_stages_2d, num_warps = 1, 8
+            waves_per_eu = 1
+        elif arch.is_rdna:
             num_stages_2d, num_warps = 1, 4
         else:
             num_stages_2d, num_warps = 3, 2
@@ -100,6 +135,18 @@ def select_2d_config(
     if max_seqlen_q >= 256:
         BLOCK_M = 64 if arch.is_rdna else 128
         num_stages_2d, num_warps = 1, 4
+
+    if (
+        not all_decode
+        and arch.name == "gfx1201"
+        and head_size == 256
+        and max_seqlen_q >= 256
+        and max_seqlen_k <= 24576
+    ):
+        # Qwen prefill is chunked at 8192 tokens. Eight warps improve the
+        # first three chunks, while four warps remain faster for longer KV.
+        num_warps = 8
+        waves_per_eu = 1
 
     BLOCK_Q = BLOCK_M // num_queries_per_kv
     num_stages_2d = min(max_num_stages_2d, num_stages_2d)
@@ -134,7 +181,9 @@ def select_3d_config(
     kv_cache_dtype: torch.dtype,
     shuffled_kv_cache: bool = False,
     NUM_BLOCKS_GATHER_PER_TILE: int = 1,
-    SLIDING_WINDOW: int = None,
+    SLIDING_WINDOW: int | None = None,
+    all_decode: bool = False,
+    short_query: bool = False,
 ):
     # TODO: wait for Triton compiler to support ds_load_tr4 before we can include torch.uint8 kv_cache_dtype
     # assert kv_cache_dtype in (torch.bfloat16, e4m3_dtype, torch.uint8, ), f"kv_cache_dtype only supports BF16 ({torch.bfloat16}), FP8 ({e4m3_dtype}), FP4 ({torch.uint8})"
@@ -148,6 +197,14 @@ def select_3d_config(
     waves_per_eu = 2
     num_segments = 0
     attn_stages = 2
+    arch = get_arch()
+    tuned_gfx1201 = arch.name == "gfx1201" and head_size == 256 and (
+        all_decode or short_query
+    )
+    if tuned_gfx1201:
+        # The q=1 decode and q=2..8 speculative-verification paths have the
+        # same wide-head VGPR behavior on RDNA4.
+        attn_warps = 4 if all_decode else _GFX1201_SHORT_QUERY_ATTN_WARPS
     if IS_DEVICE_ARCH_GFX12:
         attn_warps = 1
         TILE_SIZE = block_size
@@ -189,7 +246,11 @@ def select_3d_config(
         #     attn_warps = min(attn_warps, 4)
     else:
         occ = waves_per_eu * 4 // attn_warps
-        target_num_prgms = target_num_prgms * occ
+        # The gfx1201 target is already an empirically tuned workgroup count;
+        # multiplying it by occupancy doubles the split count and regresses
+        # both decode and speculative verification.
+        if not tuned_gfx1201:
+            target_num_prgms = target_num_prgms * occ
 
         TILE_SIZE = min(64, triton.next_power_of_2(block_size))
 
@@ -264,6 +325,7 @@ def use_2d_kernel(
     max_seqlen_k,
     target_num_prgms,
     num_2d_prgms,
+    decode_2d_max_seqlen=512,
 ):
     # if IS_DEVICE_ARCH_GFX12, always use 3D if all_decode and 2D otherwise
     if IS_DEVICE_ARCH_GFX12:
@@ -271,7 +333,7 @@ def use_2d_kernel(
 
     return (
         (sliding_window > 0)
-        or (max_seqlen_k <= 512)
+        or (max_seqlen_k <= decode_2d_max_seqlen)
         or (num_2d_prgms > target_num_prgms)
     )
 
@@ -370,7 +432,7 @@ def unified_attention(
     #   <= floor(\sum_i(query_len[i]) / BLOCK_Q) + num_seqs
     #    = floor(q.shape[0] / BLOCK_Q) + num_seqs
     cu_count = get_num_sms()
-    target_num_prgms = cu_count * 4
+    arch = get_arch()
     ALL_DECODE = max_seqlen_q == 1
     if ALL_DECODE:
         total_num_q_blocks = num_seqs
@@ -378,6 +440,27 @@ def unified_attention(
         total_num_q_blocks = num_tokens // BLOCK_Q + num_seqs
     num_2d_prgms = total_num_q_blocks * num_kv_heads
     ALL_DECODE = int(max_seqlen_q) == 1
+    SHORT_QUERY = int(max_seqlen_q) <= 8
+    selector_target_num_prgms = cu_count * 4
+    split_target_num_prgms = selector_target_num_prgms
+    decode_2d_max_seqlen = 512
+    if ALL_DECODE and arch.name == "gfx1201":
+        # Keep the 2D/3D selector target independent from the empirically
+        # tuned split-K workgroup count.
+        split_target_num_prgms = (
+            cu_count * _GFX1201_DECODE_SPLIT_CU_MULTIPLIER
+        )
+        if head_size == 256:
+            decode_2d_max_seqlen = _GFX1201_DECODE_2D_MAX_SEQLEN
+    elif SHORT_QUERY and arch.name == "gfx1201" and head_size == 256:
+        split_target_num_prgms = (
+            cu_count * _GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER
+        )
+        if int(max_seqlen_q) >= 8:
+            split_target_num_prgms = max(split_target_num_prgms, cu_count * 8)
+        elif int(max_seqlen_q) >= 6:
+            split_target_num_prgms = max(split_target_num_prgms, cu_count * 4)
+
     # if batch contains a prefill
     if use_2d_kernel(
         head_size,
@@ -385,8 +468,9 @@ def unified_attention(
         ALL_DECODE,
         max_seqlen_q,
         max_seqlen_k,
-        target_num_prgms,
+        selector_target_num_prgms,
         num_2d_prgms,
+        decode_2d_max_seqlen,
     ):
 
         # The gfx1250 Gluon 2d kernel only handles bf16/fp8 q+kv (with optional
@@ -496,13 +580,15 @@ def unified_attention(
             head_size,
             block_size,
             max_seqlen_k,
-            target_num_prgms,
+            split_target_num_prgms,
             num_2d_prgms,
             q_dtype,
             kv_cache_dtype,
             shuffled_kv_cache,
             NUM_BLOCKS_GATHER_PER_TILE,
             SLIDING_WINDOW,
+            ALL_DECODE,
+            SHORT_QUERY,
         )
         NUM_SEGMENTS = attn_config["NUM_SEGMENTS_PER_SEQ"]
         if NUM_SEGMENTS > 1:

@@ -7,10 +7,14 @@ import pytest
 import torch
 
 from aiter.ops.triton.attention.unified_attention import (
-    unified_attention,
     is_2d_gluon_available,
+    select_2d_config,
+    select_3d_config,
+    unified_attention,
+    use_2d_kernel,
 )
 from aiter.ops.triton.utils.shuffle import shuffle_weight, shuffle_scale_batched
+from aiter.ops.triton._triton_kernels.flash_attn_triton_amd.utils import get_arch
 from op_tests.triton_tests.quant.test_quant_mxfp4 import (
     torch_dynamic_mxfp4_quant,
 )
@@ -20,6 +24,83 @@ from aiter.test_common import checkAllclose
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250",)
+
+
+def test_gfx1201_qwen_decode_config() -> None:
+    if get_arch().name != "gfx1201":
+        pytest.skip("gfx1201-specific decode scheduling")
+
+    common_2d = {
+        "block_size": 832,
+        "head_size": 256,
+        "sliding_window": 0,
+        "num_queries_per_kv": 6,
+        "q_dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "shuffled_kv_cache": False,
+    }
+    config_2d = select_2d_config(
+        **common_2d,
+        all_decode=True,
+        max_seqlen_q=1,
+        max_seqlen_k=2816,
+        num_2d_prgms=2,
+    )
+    assert config_2d["num_warps"] == 8
+    assert config_2d["waves_per_eu"] == 1
+
+    prefill_config = select_2d_config(
+        **common_2d,
+        all_decode=False,
+        max_seqlen_q=8192,
+        max_seqlen_k=24576,
+        num_2d_prgms=1640,
+    )
+    assert prefill_config["num_warps"] == 8
+    assert prefill_config["waves_per_eu"] == 1
+
+    long_prefill_config = select_2d_config(
+        **common_2d,
+        all_decode=False,
+        max_seqlen_q=8192,
+        max_seqlen_k=32768,
+        num_2d_prgms=1640,
+    )
+    assert long_prefill_config["num_warps"] == 4
+    assert long_prefill_config["waves_per_eu"] == 6
+
+    common_3d = {
+        "head_size": 256,
+        "block_size": 832,
+        "max_seqlen_k": 32768,
+        "q_dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+    }
+    attn_config, reduce_config = select_3d_config(
+        **common_3d,
+        target_num_prgms=128,
+        num_2d_prgms=2,
+        all_decode=True,
+    )
+    assert attn_config["num_warps"] == 4
+    assert attn_config["NUM_SEGMENTS_PER_SEQ"] == 64
+    assert reduce_config["num_warps"] == 2
+
+    short_config, short_reduce_config = select_3d_config(
+        **common_3d,
+        target_num_prgms=64,
+        num_2d_prgms=6,
+        short_query=True,
+    )
+    assert short_config["num_warps"] == 4
+    assert short_config["NUM_SEGMENTS_PER_SEQ"] == 16
+    assert short_reduce_config["NUM_SEGMENTS_PER_SEQ"] == 16
+
+    selector_args = (256, 0, True, 1, 2816, 128, 2)
+    assert use_2d_kernel(*selector_args, decode_2d_max_seqlen=2816)
+    assert not use_2d_kernel(
+        256, 0, True, 1, 2817, 128, 2, decode_2d_max_seqlen=2816
+    )
 
 
 def shuffle_kv_cache(

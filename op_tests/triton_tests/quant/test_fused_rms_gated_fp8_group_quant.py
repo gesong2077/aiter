@@ -29,6 +29,7 @@ def ref_rmsnorm_quant(
     fmin: float,
     fmax: float,
     group_size: int | None,
+    round_output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     x32 = x.float()
     z32 = z.float()
@@ -42,6 +43,8 @@ def ref_rmsnorm_quant(
             y = y * (z32 * torch.sigmoid(z32))
         elif activation == "sigmoid":
             y = y * torch.sigmoid(z32)
+    if round_output_dtype is not None:
+        y = y.to(round_output_dtype).float()
     fp8_dtype = get_fp8_e4m3_dtype()
     gs = x.shape[1] if group_size is None else group_size
     ng = x.shape[1] // gs
@@ -52,6 +55,67 @@ def ref_rmsnorm_quant(
     if group_size is None:
         scales = scales.squeeze(-1)
     return q, scales
+
+
+@cuda_ok
+def test_fused_rms_gated_fp8_group_quant_can_preserve_bf16_rounding():
+    """Match an unfused RMSNormGated BF16 output followed by FP8 quant."""
+    device = "cuda"
+    torch.manual_seed(7)
+    M, N = 24, 128
+    x = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+    z = torch.full_like(x, 20.0)
+    w = torch.randn(N, device=device, dtype=torch.bfloat16)
+    fmin, fmax = get_fp8_min_max_bounds(get_fp8_e4m3_dtype())
+
+    y_q, scales = fused_rms_gated_fp8_group_quant(
+        x,
+        w,
+        None,
+        z,
+        1e-6,
+        norm_before_gate=True,
+        activation="sigmoid",
+        fp8_min=fmin,
+        fp8_max=fmax,
+        fp8_min_scaling_factor=1e-10 / fmax,
+        group_size=N,
+        round_output_to_input_dtype=True,
+    )
+    y_ref, scales_ref = ref_rmsnorm_quant(
+        x,
+        w,
+        None,
+        z,
+        1e-6,
+        True,
+        "sigmoid",
+        fmin,
+        fmax,
+        N,
+        round_output_dtype=torch.bfloat16,
+    )
+
+    # Triton and torch differ by at most one FP32 ULP in the final divide.
+    torch.testing.assert_close(scales, scales_ref, rtol=2e-7, atol=1e-9)
+    rounded_mismatches = torch.count_nonzero(y_q != y_ref).item()
+    assert rounded_mismatches <= 1
+
+    y_unrounded, _ = fused_rms_gated_fp8_group_quant(
+        x,
+        w,
+        None,
+        z,
+        1e-6,
+        norm_before_gate=True,
+        activation="sigmoid",
+        fp8_min=fmin,
+        fp8_max=fmax,
+        fp8_min_scaling_factor=1e-10 / fmax,
+        group_size=N,
+        round_output_to_input_dtype=False,
+    )
+    assert torch.count_nonzero(y_unrounded != y_ref).item() > rounded_mismatches
 
 
 def _scale_broadcast(
