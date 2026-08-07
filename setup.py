@@ -12,6 +12,14 @@ from setuptools.command.build_ext import build_ext
 this_dir = os.path.dirname(os.path.abspath(__file__))
 OPT_COMPILER_CONFIG = os.path.join(this_dir, "aiter", "jit", "optCompilerConfig.json")
 PACKAGE_NAME = "amd-aiter"
+AITER_GFX1201_VERSION = "0.1.19+gfx1201"
+
+# Keep source/develop installs on the release baseline while using a PEP 440
+# local-version suffix for the gfx1201 patch set (displayed as v0.1.19-gfx1201
+# in branch/documentation names).
+os.environ.setdefault(
+    "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_AITER", AITER_GFX1201_VERSION
+)
 
 FLYDSL_VERSION = "flydsl==0.2.4"
 
@@ -98,7 +106,10 @@ def _run_install_triton():
     subprocess.check_call(["bash", install_triton])
 
 
-AITER_USE_SYSTEM_TRITON = int(os.environ.get("AITER_USE_SYSTEM_TRITON", 0))
+# This source tree is paired with the locally built ROCm Triton checkout.
+# Keep it by default so the documented ``python3 setup.py develop`` flow does
+# not replace it with a wheel after Triton was compiled first.
+AITER_USE_SYSTEM_TRITON = int(os.environ.get("AITER_USE_SYSTEM_TRITON", 1))
 
 
 def _torch_version_below(min_version):
