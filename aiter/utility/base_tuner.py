@@ -14,6 +14,7 @@ from aiter import logger
 from operator import itemgetter
 import time
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_cu_num as _chip_get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as _chip_get_gfx
 
 INVALID_TIME = -1
@@ -463,10 +464,12 @@ class TunerCommon:
         tunedf.to_csv(tune_file, index=False)
 
     def get_cu_num(self):
-        gpu = torch.cuda.current_device()
-        device_properties = torch.cuda.get_device_properties(gpu)
-        cu_num = device_properties.multi_processor_count
-        return cu_num
+        # Keep tuning CSV keys identical to the production dispatch key.
+        # On RDNA, PyTorch exposes the number of WGPs as
+        # ``multi_processor_count`` (32 on an R9700), while rocminfo and the
+        # AITER production dispatcher use physical CUs (64).  Mixing the two
+        # makes every gfx12 tuning row unreachable at runtime.
+        return _chip_get_cu_num()
 
     def get_gfx(self):
         return _chip_get_gfx()

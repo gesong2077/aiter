@@ -911,6 +911,62 @@ def build_module(
             if not any("ASM_DEBUG" in f for f in flags_extra_hip):
                 flags_hip.append("-DASM_DEBUG")
 
+        # Experimental gfx1201 custom-all-reduce synchronization prototype.
+        # This is a compile-time switch, so callers must use AITER_REBUILD=2
+        # when changing it after module_custom_all_reduce.so already exists.
+        # An explicit zero keeps the default behavior deterministic and makes
+        # the selected path visible in the saved build command.
+        if md_name == "module_custom_all_reduce":
+            signal_lane_fence = os.environ.get(
+                "AITER_GFX1201_CUSTOM_AR_SIGNAL_LANE_FENCE", "0"
+            )
+            if signal_lane_fence not in ("0", "1"):
+                raise ValueError(
+                    "AITER_GFX1201_CUSTOM_AR_SIGNAL_LANE_FENCE must be 0 or 1"
+                )
+            flags_hip.append(
+                "-DAITER_CUSTOM_AR_GFX12_SIGNAL_LANE_FENCE="
+                f"{signal_lane_fence}"
+            )
+            tp2_peer_only_sync = os.environ.get(
+                "AITER_GFX1201_CUSTOM_AR_TP2_PEER_ONLY_SYNC", "0"
+            )
+            if tp2_peer_only_sync not in ("0", "1"):
+                raise ValueError(
+                    "AITER_GFX1201_CUSTOM_AR_TP2_PEER_ONLY_SYNC must be 0 or 1"
+                )
+            flags_hip.append(
+                "-DAITER_CUSTOM_AR_GFX12_TP2_PEER_ONLY_SYNC="
+                f"{tp2_peer_only_sync}"
+            )
+            tp2_skip_start_fence = os.environ.get(
+                "AITER_GFX1201_CUSTOM_AR_TP2_SKIP_START_FENCE", "0"
+            )
+            if tp2_skip_start_fence not in ("0", "1"):
+                raise ValueError(
+                    "AITER_GFX1201_CUSTOM_AR_TP2_SKIP_START_FENCE must be 0 or 1"
+                )
+            if tp2_skip_start_fence == "1" and tp2_peer_only_sync != "1":
+                raise ValueError(
+                    "AITER_GFX1201_CUSTOM_AR_TP2_SKIP_START_FENCE=1 requires "
+                    "AITER_GFX1201_CUSTOM_AR_TP2_PEER_ONLY_SYNC=1"
+                )
+            flags_hip.append(
+                "-DAITER_CUSTOM_AR_GFX12_TP2_SKIP_START_FENCE="
+                f"{tp2_skip_start_fence}"
+            )
+            weight_bias_1_x2_pack = os.environ.get(
+                "AITER_GFX1201_CUSTOM_AR_WEIGHT_BIAS_1_X2_PACK", "0"
+            )
+            if weight_bias_1_x2_pack not in ("0", "1"):
+                raise ValueError(
+                    "AITER_GFX1201_CUSTOM_AR_WEIGHT_BIAS_1_X2_PACK must be 0 or 1"
+                )
+            flags_hip.append(
+                "-DAITER_CUSTOM_AR_GFX12_WEIGHT_BIAS_1_X2_PACK="
+                f"{weight_bias_1_x2_pack}"
+            )
+
         flags_cc += flags_extra_cc
         flags_hip += flags_extra_hip
         archs = validate_and_update_archs()

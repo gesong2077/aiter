@@ -51,6 +51,7 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
     stride_final_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
+    MIN_VALID_STATE_INDEX: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
     INPLACE_FINAL_STATE: tl.constexpr,  # whether to store final state inplace
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
@@ -108,7 +109,9 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
             state_idx = tl.load(
                 ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
             ).to(tl.int64)
-            if state_idx < 0:
+            if state_idx < MIN_VALID_STATE_INDEX:
+                zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
+                tl.store(p_o, zero, mask=mask_v)
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
@@ -148,7 +151,7 @@ def fused_rearrange_sigmoid_gated_delta_rule_update_kernel(
             final_state_idx = tl.load(
                 ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
             ).to(tl.int64)
-            if final_state_idx >= 0:
+            if final_state_idx >= MIN_VALID_STATE_INDEX:
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)

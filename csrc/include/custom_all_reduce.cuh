@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 #include "aiter_hip_common.h"
+#include "custom_all_reduce_arch.h"
 #include "hip_float8.h"
 #include "opus/opus.hpp"
 #include <hip/hip_bf16.h>
@@ -166,19 +167,70 @@ DINLINE void start_sync(const RankSignals& sg,
                         int rank)
 {
 #ifdef USE_ROCM
+#if AITER_CUSTOM_AR_GFX12 && AITER_CUSTOM_AR_GFX12_TP2_PEER_ONLY_SYNC
+    if constexpr(ngpus == 2)
+    {
+        uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
+        if(threadIdx.x == 0)
+        {
+            // The producer kernel completed on this stream before this
+            // collective.  Publish only to the peer; a self notification is
+            // redundant because the local pointer is already readable.
+#if !AITER_CUSTOM_AR_GFX12_TP2_SKIP_START_FENCE
+            __threadfence_system();
+#endif
+            int peer = rank ^ 1;
+            __scoped_atomic_store_n(&sg.signals[peer]->start[blockIdx.x][rank],
+                                    flag,
+                                    __ATOMIC_RELEASE,
+                                    __MEMORY_SCOPE_SYSTEM);
+            while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][peer],
+                                         __ATOMIC_ACQUIRE,
+                                         __MEMORY_SCOPE_SYSTEM) < flag)
+                ;
+        }
+        __syncthreads();
+        if(threadIdx.x == 0)
+            self_sg->_flag[blockIdx.x] = flag;
+        return;
+    }
+#endif
+#if AITER_CUSTOM_AR_GFX12 && !AITER_CUSTOM_AR_GFX12_SIGNAL_LANE_FENCE
+    // RDNA4 peer memory is not cache coherent across PCIe.  The relaxed,
+    // device-scope handshake used on Instinct can let a rank observe the
+    // signal before the peer's registered input buffer is globally visible.
+    // The production path establishes a system-scope release/acquire edge
+    // from every thread before any peer reads.
+    __threadfence_system();
+#endif
     uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
     if(threadIdx.x < ngpus)
     {
+#if AITER_CUSTOM_AR_GFX12 && AITER_CUSTOM_AR_GFX12_SIGNAL_LANE_FENCE
+        // Experimental gfx12 path: only the lanes that publish peer signals
+        // execute the system fence.  All signal lanes still fence before their
+        // release store, and the block-wide barrier below is unchanged.
+        __threadfence_system();
+#endif
         // simultaneously write to the corresponding flag of all ranks.
         // Latency = 1 p2p write
         __scoped_atomic_store_n(&sg.signals[threadIdx.x]->start[blockIdx.x][rank],
                                 flag,
+#if AITER_CUSTOM_AR_GFX12
+                                __ATOMIC_RELEASE,
+#else
                                 __ATOMIC_RELAXED,
+#endif
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
         while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
+#if AITER_CUSTOM_AR_GFX12
+                                     __ATOMIC_ACQUIRE,
+                                     __MEMORY_SCOPE_SYSTEM) < flag)
+#else
                                      __ATOMIC_RELAXED,
                                      __MEMORY_SCOPE_DEVICE) < flag)
+#endif
             ;
     }
     __syncthreads();
@@ -225,12 +277,21 @@ DINLINE void end_sync(const RankSignals& sg,
         // Latency = 1 p2p write
         __scoped_atomic_store_n(&sg.signals[threadIdx.x]->end[blockIdx.x][rank],
                                 flag,
+#if AITER_CUSTOM_AR_GFX12
+                                __ATOMIC_RELEASE,
+#else
                                 final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
+#endif
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
         while(__scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
+#if AITER_CUSTOM_AR_GFX12
+                                     __ATOMIC_ACQUIRE,
+                                     __MEMORY_SCOPE_SYSTEM) < flag)
+#else
                                      final_sync ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE,
                                      __MEMORY_SCOPE_DEVICE) < flag)
+#endif
             ;
     }
     __syncthreads();
@@ -2054,7 +2115,7 @@ __global__ void __launch_bounds__(1024, 1)
                                              RankSignals sg,
                                              Signal* self_sg,
                                              int rank,
-                                             T* __restrict__ residual_inp,
+                                             T* residual_inp,
                                              T* __restrict__ residual_out,
                                              OutT* __restrict__ output,
                                              T* __restrict__ weight,
@@ -2063,7 +2124,8 @@ __global__ void __launch_bounds__(1024, 1)
                                              int hidden_dim,
                                              int group_size,
                                              float eps,
-                                             T* __restrict__ bf16_output)
+                                             T* __restrict__ bf16_output = nullptr,
+                                             T* allreduce_output = nullptr)
 {
     constexpr int pack_size = 16 / sizeof(T);
     int block_size          = hidden_dim / pack_size;
@@ -2108,7 +2170,18 @@ __global__ void __launch_bounds__(1024, 1)
             for(int v = 0; v < pack_size; ++v)
                 acc[v] = upcast_s(downcast_s<T>(acc[v]));
 
+            // Load the old residual before publishing the reduced value because
+            // Qwen's row-parallel output buffer may alias residual_inp.
             P res = *reinterpret_cast<P*>(residual_inp + idx);
+
+            if(allreduce_output != nullptr)
+            {
+#pragma unroll
+                for(int v = 0; v < pack_size; ++v)
+                    vec[v] = downcast_s<T>(acc[v]);
+                *reinterpret_cast<P*>(allreduce_output + idx) = vec;
+            }
+
 #pragma unroll
             for(int v = 0; v < pack_size; ++v)
                 acc[v] += upcast_s(res[v]);
@@ -2135,7 +2208,8 @@ void allreduce_fusion_kernel_1stage_per_group_launcher(
     T* residual_inp, T* residual_out, OutT* output, T* weight,
     float* scale_out, int size, int hidden_dim, int group_size,
     float eps, hipStream_t stream, T* bf16_output = nullptr,
-    bool transpose_scale = false)
+    bool transpose_scale = false,
+    T* allreduce_output = nullptr)
 {
     auto pack_size  = 16 / sizeof(T);
     int block_size  = hidden_dim / pack_size;
@@ -2154,13 +2228,312 @@ void allreduce_fusion_kernel_1stage_per_group_launcher(
                                          residual_inp, residual_out,
                                          output, weight, scale_out,
                                          size, hidden_dim, group_size, eps,
-                                         bf16_output);
+                                         bf16_output, allreduce_output);
     };
     if(transpose_scale)
         launch(std::true_type{});
     else
         launch(std::false_type{});
 }
+
+// Independent Gemma/Qwen decode specialization. Keep this separate from the
+// generic per-group kernel so its ABI and weight-bias=0 code generation remain
+// byte-for-byte unchanged. The conversion order intentionally matches the
+// eliminated pointwise node: BF16 -> FP32, +1, then round back to BF16 before
+// the RMS epilogue upcasts gamma again.
+template <typename T, typename OutT, int ngpus>
+__global__ void __launch_bounds__(1024, 1)
+    allreduce_fusion_kernel_1stage_per_group_weight_bias_1(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        int rank,
+        T* residual_inp,
+        T* __restrict__ residual_out,
+        OutT* __restrict__ output,
+        T* __restrict__ weight,
+        float* __restrict__ scale_out,
+        int size,
+        int hidden_dim,
+        int group_size,
+        float eps,
+        T* __restrict__ bf16_output = nullptr,
+        T* allreduce_output = nullptr)
+{
+    constexpr int pack_size = 16 / sizeof(T);
+    int block_size          = hidden_dim / pack_size;
+    bool active             = (int)threadIdx.x < block_size;
+    using P                 = typename opus::vector_t<T, pack_size>;
+    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
+    int tidx                = blockIdx.x;
+    int access_id_in_token  = threadIdx.x * pack_size;
+    int idx                 = tidx * hidden_dim + access_id_in_token;
+    const P* ptrs[ngpus];
+    P* tmps[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; ++i)
+    {
+        ptrs[i] = (const P*)_dp->ptrs[i];
+        tmps[i] = get_tmp_buf<P>(sg.signals[i]);
+    }
+    start_sync<ngpus>(sg, self_sg, rank);
+
+    A acc{};
+    P vec{};
+    P weight_p{};
+    if(active)
+    {
+        vec = ptrs[0][idx / pack_size];
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+            acc[v] = upcast_s(vec[v]);
+
+#pragma unroll
+        for(int r = 1; r < ngpus; ++r)
+        {
+            vec = ptrs[r][idx / pack_size];
+#pragma unroll
+            for(int v = 0; v < pack_size; ++v)
+                acc[v] += upcast_s(vec[v]);
+        }
+
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+            acc[v] = upcast_s(downcast_s<T>(acc[v]));
+
+        // Load the old residual before an optional aliased AR-output write.
+        P res = *reinterpret_cast<P*>(residual_inp + idx);
+        if(allreduce_output != nullptr)
+        {
+#pragma unroll
+            for(int v = 0; v < pack_size; ++v)
+                vec[v] = downcast_s<T>(acc[v]);
+            *reinterpret_cast<P*>(allreduce_output + idx) = vec;
+        }
+
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+            acc[v] += upcast_s(res[v]);
+
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+            vec[v] = downcast_s<T>(acc[v]);
+        *reinterpret_cast<P*>(residual_out + idx) = vec;
+
+        weight_p = *reinterpret_cast<P*>(weight + access_id_in_token);
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+            weight_p[v] = downcast_s<T>(upcast_s(weight_p[v]) + 1.0f);
+    }
+    int padded_block_size = (int)blockDim.x;
+    ar_fusion_epilogue_per_group<P, A, T, OutT, pack_size>(
+        acc, weight_p, hidden_dim, eps, idx, tidx, padded_block_size,
+        group_size, output, scale_out, active, bf16_output);
+}
+
+template <typename T, typename OutT, int NGPUS>
+void allreduce_fusion_kernel_1stage_per_group_weight_bias_1_launcher(
+    RankData* _dp, RankSignals sg, Signal* self_sg, int rank,
+    T* residual_inp, T* residual_out, OutT* output, T* weight,
+    float* scale_out, int size, int hidden_dim, int group_size,
+    float eps, hipStream_t stream, T* bf16_output = nullptr,
+    T* allreduce_output = nullptr)
+{
+    auto pack_size  = 16 / sizeof(T);
+    int block_size  = hidden_dim / pack_size;
+    int padded_size = (block_size + 31) / 32 * 32;
+    int m           = size / hidden_dim;
+    dim3 grid(m);
+    dim3 block(padded_size);
+    allreduce_fusion_kernel_1stage_per_group_weight_bias_1<T, OutT, NGPUS>
+        <<<grid, block, 0, stream>>>(
+            _dp, sg, self_sg, rank, residual_inp, residual_out, output,
+            weight, scale_out, size, hidden_dim, group_size, eps,
+                                     bf16_output, allreduce_output);
+}
+
+#if AITER_CUSTOM_AR_GFX12 && AITER_CUSTOM_AR_GFX12_WEIGHT_BIAS_1_X2_PACK
+// Exact M=1, N=5120, group=128, TP2 specialization.  Thread t handles the
+// same packs as old threads t and t+320.  The two per-wave partial sums are
+// stored in old-wave order before the final 20-way reduction, preserving the
+// original RMS accumulation tree while halving the physical block size.
+template <typename T, typename OutT>
+__global__ void __launch_bounds__(320, 1)
+    allreduce_fusion_kernel_1stage_per_group_weight_bias_1_x2(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        int rank,
+        T* residual_inp,
+        T* __restrict__ residual_out,
+        OutT* __restrict__ output,
+        T* __restrict__ weight,
+        float* __restrict__ scale_out,
+        float eps,
+        T* __restrict__ bf16_output,
+        T* allreduce_output)
+{
+    constexpr int pack_size         = 16 / sizeof(T);
+    constexpr int hidden_dim        = 5120;
+    constexpr int old_block_size    = hidden_dim / pack_size;
+    constexpr int block_size        = old_block_size / 2;
+    constexpr int wave_size         = 32;
+    constexpr int physical_waves    = block_size / wave_size;
+    constexpr int old_waves         = old_block_size / wave_size;
+    constexpr int group_size        = 128;
+    constexpr int threads_per_group = group_size / pack_size;
+    constexpr int num_groups        = hidden_dim / group_size;
+    static_assert(pack_size == 8, "x2 specialization requires BF16 packs");
+    static_assert(block_size == 320, "unexpected exact-shape block size");
+
+    using P  = typename opus::vector_t<T, pack_size>;
+    using A  = typename opus::vector_t<opus::fp32_t, pack_size>;
+    using OP = typename opus::vector_t<OutT, pack_size>;
+
+    const P* ptrs[2];
+#pragma unroll
+    for(int r = 0; r < 2; ++r)
+        ptrs[r] = reinterpret_cast<const P*>(_dp->ptrs[r]);
+
+    start_sync<2>(sg, self_sg, rank);
+
+    int pack_idx0 = threadIdx.x;
+    int pack_idx1 = threadIdx.x + block_size;
+    int idx0      = pack_idx0 * pack_size;
+    int idx1      = pack_idx1 * pack_size;
+    A acc0{};
+    A acc1{};
+    P vec0 = ptrs[0][pack_idx0];
+    P vec1 = ptrs[0][pack_idx1];
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        acc0[v] = upcast_s(vec0[v]);
+        acc1[v] = upcast_s(vec1[v]);
+    }
+    P peer0 = ptrs[1][pack_idx0];
+    P peer1 = ptrs[1][pack_idx1];
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        acc0[v] += upcast_s(peer0[v]);
+        acc1[v] += upcast_s(peer1[v]);
+        acc0[v] = upcast_s(downcast_s<T>(acc0[v]));
+        acc1[v] = upcast_s(downcast_s<T>(acc1[v]));
+    }
+
+    P res0 = *reinterpret_cast<P*>(residual_inp + idx0);
+    P res1 = *reinterpret_cast<P*>(residual_inp + idx1);
+    if(allreduce_output != nullptr)
+    {
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+        {
+            vec0[v] = downcast_s<T>(acc0[v]);
+            vec1[v] = downcast_s<T>(acc1[v]);
+        }
+        *reinterpret_cast<P*>(allreduce_output + idx0) = vec0;
+        *reinterpret_cast<P*>(allreduce_output + idx1) = vec1;
+    }
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        acc0[v] += upcast_s(res0[v]);
+        acc1[v] += upcast_s(res1[v]);
+        vec0[v] = downcast_s<T>(acc0[v]);
+        vec1[v] = downcast_s<T>(acc1[v]);
+    }
+    *reinterpret_cast<P*>(residual_out + idx0) = vec0;
+    *reinterpret_cast<P*>(residual_out + idx1) = vec1;
+
+    P weight0 = *reinterpret_cast<P*>(weight + idx0);
+    P weight1 = *reinterpret_cast<P*>(weight + idx1);
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        weight0[v] = downcast_s<T>(upcast_s(weight0[v]) + 1.0f);
+        weight1[v] = downcast_s<T>(upcast_s(weight1[v]) + 1.0f);
+    }
+
+    float square0 = 0.0f;
+    float square1 = 0.0f;
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        square0 += acc0[v] * acc0[v];
+        square1 += acc1[v] * acc1[v];
+    }
+    square0 = warpReduce<AddFunctor, float, wave_size>(square0);
+    square1 = warpReduce<AddFunctor, float, wave_size>(square1);
+    static __shared__ float wave_sums[old_waves];
+    static __shared__ float inverse_rms;
+    int lane = threadIdx.x % wave_size;
+    int wave = threadIdx.x / wave_size;
+    if(lane == 0)
+    {
+        wave_sums[wave]                  = square0;
+        wave_sums[wave + physical_waves] = square1;
+    }
+    __syncthreads();
+    float total = lane < old_waves ? wave_sums[lane] : 0.0f;
+    total       = warpReduceRuntime<AddFunctor, float>(total, wave_size);
+    if(threadIdx.x == 0)
+        inverse_rms = rsqrtf(total / hidden_dim + eps);
+    __syncthreads();
+
+    A out0{};
+    A out1{};
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        out0[v] = acc0[v] * inverse_rms * upcast_s(weight0[v]);
+        out1[v] = acc1[v] * inverse_rms * upcast_s(weight1[v]);
+    }
+    if(bf16_output != nullptr)
+    {
+        P bf0;
+        P bf1;
+#pragma unroll
+        for(int v = 0; v < pack_size; ++v)
+        {
+            bf0[v] = downcast_s<T>(out0[v]);
+            bf1[v] = downcast_s<T>(out1[v]);
+        }
+        *reinterpret_cast<P*>(bf16_output + idx0) = bf0;
+        *reinterpret_cast<P*>(bf16_output + idx1) = bf1;
+    }
+
+    auto max_fn = [](float a, float b) { return a > b ? a : b; };
+    float max0  = -1.0f;
+    float max1  = -1.0f;
+#pragma unroll
+    for(int v = 0; v < pack_size; ++v)
+    {
+        max0 = max_fn(max0, std::abs(out0[v]));
+        max1 = max_fn(max1, std::abs(out1[v]));
+    }
+#pragma unroll
+    for(int stride = threads_per_group / 2; stride > 0; stride >>= 1)
+    {
+        max0 = max_fn(max0, __shfl_xor(max0, stride, threads_per_group));
+        max1 = max_fn(max1, __shfl_xor(max1, stride, threads_per_group));
+    }
+    float fp8_upbound =
+        opus::cast<opus::fp32_t>(opus::numeric_limits<opus::fp8_t>::max());
+    float scale0 = max0 == 0.0f ? 1.0f : max0 / fp8_upbound;
+    float scale1 = max1 == 0.0f ? 1.0f : max1 / fp8_upbound;
+    OP quant0     = packQuant<opus::fp32_t, pack_size>(out0, scale0);
+    OP quant1     = packQuant<opus::fp32_t, pack_size>(out1, scale1);
+    *reinterpret_cast<OP*>(output + idx0) = quant0;
+    *reinterpret_cast<OP*>(output + idx1) = quant1;
+    int lane_in_group = threadIdx.x % threads_per_group;
+    if(lane_in_group == 0)
+    {
+        scale_out[pack_idx0 / threads_per_group] = scale0;
+        scale_out[pack_idx1 / threads_per_group] = scale1;
+    }
+}
+#endif
 
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(1024, 1)
@@ -2880,7 +3253,7 @@ __global__ void __launch_bounds__(1024, 1)
                                              RankSignals sg,
                                              Signal* self_sg,
                                              int rank,
-                                             T* __restrict__ residual_inp,
+                                             T* residual_inp,
                                              T* __restrict__ residual_out,
                                              OutT* __restrict__ output,
                                              T* __restrict__ weight,
@@ -2889,7 +3262,8 @@ __global__ void __launch_bounds__(1024, 1)
                                              int hidden_dim,
                                              int group_size,
                                              float eps,
-                                             T* __restrict__ bf16_output = nullptr)
+                                             T* __restrict__ bf16_output = nullptr,
+                                             T* allreduce_output = nullptr)
 {
     constexpr int pack_size = 16 / sizeof(T);
     int block_size          = hidden_dim / pack_size;
@@ -2948,7 +3322,11 @@ __global__ void __launch_bounds__(1024, 1)
         idx += gridDim.x * hidden_dim, tidx += gridDim.x)
     {
         P vec = tmps[rank][idx / pack_size];
+        // allreduce_output may alias residual_inp, so consume the old
+        // residual before overwriting the caller-owned output buffer.
         P res = *reinterpret_cast<P*>(residual_inp + idx);
+        if(allreduce_output != nullptr)
+            *reinterpret_cast<P*>(allreduce_output + idx) = vec;
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
             vec[v] += res[v];
@@ -2969,7 +3347,8 @@ void allreduce_fusion_kernel_2stage_per_group_launcher(
     T* residual_inp, T* residual_out, OutT* output, T* weight,
     float* scale_out, int size, int hidden_dim, int group_size,
     float eps, hipStream_t stream, T* bf16_output = nullptr,
-    bool transpose_scale = false)
+    bool transpose_scale = false,
+    T* allreduce_output = nullptr)
 {
     constexpr int PACK_SIZE = 16 / sizeof(T);
     int BLOCK_SIZE          = hidden_dim / PACK_SIZE;
@@ -2984,7 +3363,8 @@ void allreduce_fusion_kernel_2stage_per_group_launcher(
             <<<numBlocks, threadsPerBlock, smem_size, stream>>>(
                 _dp, sg, self_sg, rank,
                 residual_inp, residual_out, output, weight, scale_out,
-                size, hidden_dim, group_size, eps, bf16_output);
+                size, hidden_dim, group_size, eps, bf16_output,
+                allreduce_output);
     };
     if(transpose_scale)
         launch(std::true_type{});
@@ -3041,7 +3421,7 @@ template <typename T, typename OutT, bool TRANSPOSE_SCALE = false>
 __global__ void __launch_bounds__(1024, 1)
     local_device_load_rmsnorm_quant_per_group_naive(RankSignals sg,
                                                     int rank,
-                                                    T* __restrict__ residual_inp,
+                                                    T* residual_inp,
                                                     T* __restrict__ residual_out,
                                                     OutT* __restrict__ output,
                                                     T* __restrict__ weight,
@@ -3050,7 +3430,8 @@ __global__ void __launch_bounds__(1024, 1)
                                                     int hidden_dim,
                                                     int group_size,
                                                     float eps,
-                                                    T* __restrict__ bf16_output = nullptr)
+                                                    T* __restrict__ bf16_output = nullptr,
+                                                    T* allreduce_output = nullptr)
 {
     constexpr int pack_size = 16 / sizeof(T);
     int block_size          = hidden_dim / pack_size;
@@ -3065,7 +3446,11 @@ __global__ void __launch_bounds__(1024, 1)
     {
         A acc;
         P vec = tmps[idx / pack_size];
+        // allreduce_output may alias residual_inp, so consume the old
+        // residual before overwriting the caller-owned output buffer.
         P res = *reinterpret_cast<P*>(residual_inp + idx);
+        if(allreduce_output != nullptr)
+            *reinterpret_cast<P*>(allreduce_output + idx) = vec;
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
             vec[v] += res[v];
@@ -3096,7 +3481,8 @@ void allreduce_fusion_kernel_split_per_group_launcher(RankData* _dp,
                                                       float eps,
                                                       hipStream_t stream,
                                                       T* bf16_output = nullptr,
-                                                      bool transpose_scale = false)
+                                                      bool transpose_scale = false,
+                                                      T* allreduce_output = nullptr)
 {
     // step 1: reduce-scatter + allgather cross device store (same as per-token)
     dim3 block(512);
@@ -3131,7 +3517,8 @@ void allreduce_fusion_kernel_split_per_group_launcher(RankData* _dp,
         local_device_load_rmsnorm_quant_per_group_naive<T, OutT, TRANSPOSE_SCALE>
             <<<numBlocks, threadsPerBlock, 0, stream>>>(
                 sg, rank, residual_inp, residual_out, output, weight, scale_out,
-                size, hidden_dim, group_size, eps, bf16_output);
+                size, hidden_dim, group_size, eps, bf16_output,
+                allreduce_output);
     };
     if(transpose_scale)
         launch(std::true_type{});
@@ -4506,7 +4893,8 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
                                                 int group_size,
                                                 bool use_1stage,
                                                 T* bf16_output = nullptr,
-                                                bool transpose_scale = false)
+                                                bool transpose_scale = false,
+                                                T* allreduce_output = nullptr)
 {
     auto d   = 16 / sizeof(T);
     int size = m * n;
@@ -4583,7 +4971,8 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
         allreduce_fusion_kernel_1stage_per_group_launcher<T, QT, NGPUS>(                   \
             ptrs, sg_, self_sg_, rank_,                                                     \
             residual_inp, residual_out, output, weight, scale_out,                          \
-            size, n, group_size, eps, stream, bf16_output, transpose_scale);               \
+            size, n, group_size, eps, stream, bf16_output, transpose_scale,                 \
+            allreduce_output);                                                              \
         return;                                                                             \
     }                                                                                      \
     else if(n_constrain && (size * sizeof(T) <= 512 * 1024))                               \
@@ -4591,7 +4980,8 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
         allreduce_fusion_kernel_2stage_per_group_launcher<T, QT, NGPUS>(                   \
             ptrs, sg_, self_sg_, rank_,                                                     \
             residual_inp, residual_out, output, weight, scale_out,                          \
-            size, n, group_size, eps, stream, bf16_output, transpose_scale);               \
+            size, n, group_size, eps, stream, bf16_output, transpose_scale,                 \
+            allreduce_output);                                                              \
         return;                                                                             \
     }                                                                                      \
     else if(n_constrain)                                                                   \
@@ -4599,7 +4989,8 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
         allreduce_fusion_kernel_split_per_group_launcher<T, QT, NGPUS>(                    \
             ptrs, sg_, self_sg_, rank_,                                                     \
             residual_inp, residual_out, output, weight, scale_out,                          \
-            size, n, group_size, eps, stream, bf16_output, transpose_scale);               \
+            size, n, group_size, eps, stream, bf16_output, transpose_scale,                 \
+            allreduce_output);                                                              \
         return;                                                                             \
     }                                                                                      \
     else                                                                                   \
@@ -4619,6 +5010,70 @@ void dispatchFusedAllReduceRMSNormQuantPerGroup(hipStream_t stream,
             std::to_string(world_size_));
     }
 #undef DISPATCH_AR_FUSION_PG_KERNEL
+}
+
+template <typename T, typename QT>
+void dispatchFusedAllReduceRMSNormQuantPerGroupWeightBias1(
+    hipStream_t stream,
+    T* input,
+    T* residual_inp,
+    T* residual_out,
+    QT* output,
+    float* scale_out,
+    T* weight,
+    float eps,
+    int m,
+    int n,
+    int group_size,
+    bool use_1stage,
+    T* bf16_output = nullptr,
+    T* allreduce_output = nullptr)
+{
+    constexpr int kPackSize = 16 / sizeof(T);
+    constexpr int kM = 1;
+    constexpr int kN = 5120;
+    constexpr int kGroupSize = 128;
+    if(m != kM || n != kN || group_size != kGroupSize || !use_1stage)
+    {
+        throw std::runtime_error(
+            "weight-bias-1 fused kernel requires 1-stage m=1, n=5120, "
+            "group_size=128; got m=" + std::to_string(m) +
+            " n=" + std::to_string(n) +
+            " group_size=" + std::to_string(group_size) +
+            " use_1stage=" + std::to_string(use_1stage));
+    }
+    static_assert(kN % kPackSize == 0, "target hidden size must be packed");
+    if(world_size_ != 2)
+    {
+        throw std::runtime_error(
+            "weight-bias-1 fused kernel requires TP2; got world_size=" +
+            std::to_string(world_size_));
+    }
+
+    RankData* ptrs = get_buffer_RD(stream, input);
+#if AITER_CUSTOM_AR_GFX12 && AITER_CUSTOM_AR_GFX12_WEIGHT_BIAS_1_X2_PACK
+    // hipcc still emits a host registration stub for the generic templated
+    // kernel in this translation unit.  Retain its device instantiation so
+    // module loading cannot fail symbol registration; this unreachable guard
+    // never runs for the validated non-null input contract.
+    if(input == nullptr)
+    {
+        allreduce_fusion_kernel_1stage_per_group_weight_bias_1_launcher<T, QT, 2>(
+            ptrs, sg_, self_sg_, rank_, residual_inp, residual_out, output,
+            weight, scale_out, kM * kN, kN, kGroupSize, eps, stream,
+            bf16_output, allreduce_output);
+        return;
+    }
+    allreduce_fusion_kernel_1stage_per_group_weight_bias_1_x2<T, QT>
+        <<<1, 320, 0, stream>>>(
+            ptrs, sg_, self_sg_, rank_, residual_inp, residual_out, output,
+            weight, scale_out, eps, bf16_output, allreduce_output);
+#else
+    allreduce_fusion_kernel_1stage_per_group_weight_bias_1_launcher<T, QT, 2>(
+        ptrs, sg_, self_sg_, rank_, residual_inp, residual_out, output,
+        weight, scale_out, kM * kN, kN, kGroupSize, eps, stream,
+        bf16_output, allreduce_output);
+#endif
 }
 
 template <typename T>

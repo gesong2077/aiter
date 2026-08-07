@@ -144,9 +144,27 @@ kernels_list_95x = {
     12:   TileKernelInstance(   192,     256,      128,     4,        2,       1,        16,            16,          128,      "Intrawave",        False,             True,           False,             1,     AQRowMajor=True),
 }
 
-default_kernels_cktile_dict = {
+# RDNA4 uses WMMA for FP8.  The gfx942/gfx95x candidates use MFMA K tiles
+# (16x16x64/128), which do not have a valid dispatcher on gfx12.  Keep a
+# separate, deliberately small search space whose warp instruction is the
+# native gfx12 FP8 WMMA 16x16x16.  Four-wave blocks are used here because the
+# existing eight-wave blockscale pipeline is specialized for K_Warp_Tile=128.
+kernels_list_12x = {
+    #######################| M_Tile | N_Tile | K_Tile | M_Warp | N_Warp | K_Warp | M_Warp_Tile | N_Warp_Tile | K_Warp_Tile |   Scheduler   | TiledMMAPermuteN |  TransposeC | UsePersistentKernel | BlockPerCu |
+    0:   TileKernelInstance(    64,     128,      128,     1,        4,       1,        16,            16,           16,      "Intrawave",        False,             True,           False,             1      ),
+    1:   TileKernelInstance(   128,     128,      128,     1,        4,       1,        16,            16,           16,      "Intrawave",        False,             True,           False,             1      ),
+    2:   TileKernelInstance(   128,     128,      128,     2,        2,       1,        16,            16,           16,      "Intrawave",        False,             True,           False,             1      ),
+    3:   TileKernelInstance(    64,     256,      128,     1,        4,       1,        16,            16,           16,      "Intrawave",        False,             True,           False,             1      ),
+}
+
+default_kernels_cktile_dict_942 = {
     #######################| M_Tile | N_Tile | K_Tile | M_Warp | N_Warp | K_Warp | M_Warp_Tile | N_Warp_Tile | K_Warp_Tile |   Scheduler   | TiledMMAPermuteN |  TransposeC  | UsePersistentKernel | BlockPerCu |
     -1:  TileKernelInstance(   128,     128,      128,     1,        4,       1,        16,            16,           64,      "Intrawave",        False,             True,           False,             1      ),
+}
+
+default_kernels_cktile_dict_12x = {
+    #######################| M_Tile | N_Tile | K_Tile | M_Warp | N_Warp | K_Warp | M_Warp_Tile | N_Warp_Tile | K_Warp_Tile |   Scheduler   | TiledMMAPermuteN |  TransposeC  | UsePersistentKernel | BlockPerCu |
+    -1:  TileKernelInstance(   128,     128,      128,     1,        4,       1,        16,            16,           16,      "Intrawave",        False,             True,           False,             1      ),
 }
 
 # fmt: on
@@ -155,8 +173,29 @@ default_kernels_cktile_dict = {
 arch = get_gfx()
 if arch.startswith("gfx95"):
     candidate_kernels_cktile_dict = expand_blockpercu(kernels_list_95x)
+    default_kernels_cktile_dict = default_kernels_cktile_dict_942
+elif arch.startswith("gfx12"):
+    # Keep ordinary builds small.  CK-Tile compilation cost grows sharply for
+    # the larger WMMA tiles on gfx12; opt in to the complete BPC-expanded
+    # search space only while running the offline tuner.
+    if os.getenv("AITER_GFX12_CKTILE_REPRESENTATIVE_TUNING", "0") == "1":
+        # Fast representative-shape screen: the two 128x128 tiles with BPC
+        # 1--3.  Keep IDs dense because the tune API indexes this dictionary.
+        representative_kernels = {
+            0: kernels_list_12x[1],
+            1: kernels_list_12x[2],
+        }
+        candidate_kernels_cktile_dict = expand_blockpercu(
+            representative_kernels, max_bpc=3
+        )
+    elif os.getenv("AITER_GFX12_CKTILE_EXTENDED_TUNING", "0") == "1":
+        candidate_kernels_cktile_dict = expand_blockpercu(kernels_list_12x)
+    else:
+        candidate_kernels_cktile_dict = {0: kernels_list_12x[0]}
+    default_kernels_cktile_dict = default_kernels_cktile_dict_12x
 else:
     candidate_kernels_cktile_dict = expand_blockpercu(kernels_list_942)
+    default_kernels_cktile_dict = default_kernels_cktile_dict_942
 
 # Name-based reverse lookup for get_tune_dict()
 candidate_kernels_by_name = {v.name: v for v in candidate_kernels_cktile_dict.values()}

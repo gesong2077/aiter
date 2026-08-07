@@ -1618,6 +1618,8 @@ class CustomAllreduce:
         registered: bool = False,
         use_1stage: bool = False,
         emit_bf16: bool = False,
+        transpose_scale: bool = False,
+        allreduce_output: torch.Tensor | None = None,
     ):
         K = inp.shape[-1]
         # Fail fast on bad ``group_size`` at the Python boundary. Mirrors
@@ -1629,9 +1631,16 @@ class CustomAllreduce:
         res_out = torch.empty_like(inp)
         num_groups = K // group_size
         out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
-        scale_out = torch.empty(
-            inp.shape[:-1] + (num_groups,), dtype=torch.float32, device=inp.device
-        )
+        if transpose_scale:
+            scale_out = torch.empty(
+                (num_groups, inp.shape[0]), dtype=torch.float32, device=inp.device
+            ).transpose(0, 1)
+        else:
+            scale_out = torch.empty(
+                inp.shape[:-1] + (num_groups,),
+                dtype=torch.float32,
+                device=inp.device,
+            )
         # Optional bf16/fp16 mirror of the pre-quantization normed output.
         # Requested by GDN-style layers that also need an unquantized view
         # (e.g. Qwen3.5 in_proj_ba). Zero-overhead when not requested
@@ -1641,6 +1650,21 @@ class CustomAllreduce:
         if emit_bf16:
             bf16_out = torch.empty_like(inp)
             bf16_ptr = int(bf16_out.data_ptr())
+        allreduce_out_ptr = 0
+        if allreduce_output is not None:
+            # Aliasing res_inp is intentional for Qwen row-parallel outputs;
+            # the kernels load the old residual before writing this mirror.
+            if (
+                allreduce_output.shape != inp.shape
+                or allreduce_output.dtype != inp.dtype
+                or allreduce_output.device != inp.device
+                or allreduce_output.stride() != inp.stride()
+            ):
+                raise ValueError(
+                    "allreduce_output must match input shape, dtype, device, "
+                    "and stride"
+                )
+            allreduce_out_ptr = int(allreduce_output.data_ptr())
         reg = 0 if registered else self._pool["input"].data_ptr
         reg_bytes = 0 if registered else self._pool["input"].max_size
         ops.fused_allreduce_rmsnorm_quant_per_group(
@@ -1657,6 +1681,97 @@ class CustomAllreduce:
             reg_bytes,
             use_1stage,
             bf16_ptr,
+            transpose_scale,
+            allreduce_out_ptr,
+        )
+        if emit_bf16:
+            return out, res_out, scale_out, bf16_out
+        return out, res_out, scale_out
+
+    def fused_ar_rms_per_group_quant_weight_bias_1(
+        self,
+        inp: torch.Tensor,
+        res_inp: torch.Tensor,
+        *,
+        w: torch.Tensor,
+        eps: float,
+        group_size: int = 128,
+        registered: bool = False,
+        use_1stage: bool = False,
+        emit_bf16: bool = False,
+        allreduce_output: torch.Tensor | None = None,
+    ):
+        """Exact TP2 M=1/N=5120 BF16 specialization for raw Gemma gamma.
+
+        This is deliberately a separate method and native symbol. The generic
+        ``fused_ar_rms_per_group_quant`` bias=0 call path is not changed.
+        """
+        expected_shape = (1, 5120)
+        if (
+            inp.dtype != torch.bfloat16
+            or inp.ndim != 2
+            or tuple(inp.shape) != expected_shape
+            or not inp.is_contiguous()
+            or res_inp.dtype != torch.bfloat16
+            or tuple(res_inp.shape) != expected_shape
+            or not res_inp.is_contiguous()
+            or w.dtype != torch.bfloat16
+            or tuple(w.shape) != (5120,)
+            or not w.is_contiguous()
+            or group_size != 128
+            or not use_1stage
+            or self.world_size != 2
+        ):
+            raise ValueError(
+                "weight-bias-1 fused kernel requires contiguous BF16 TP2 "
+                "M=1, N=5120, group_size=128, use_1stage=True"
+            )
+        _validate_per_group_size(group_size, inp.element_size(), inp.shape[-1])
+
+        res_out = torch.empty_like(inp)
+        out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
+        scale_out = torch.empty(
+            inp.shape[:-1] + (inp.shape[-1] // group_size,),
+            dtype=torch.float32,
+            device=inp.device,
+        )
+        bf16_out = None
+        bf16_ptr = 0
+        if emit_bf16:
+            bf16_out = torch.empty_like(inp)
+            bf16_ptr = int(bf16_out.data_ptr())
+
+        allreduce_out_ptr = 0
+        if allreduce_output is not None:
+            if (
+                allreduce_output.shape != inp.shape
+                or allreduce_output.dtype != inp.dtype
+                or allreduce_output.device != inp.device
+                or allreduce_output.stride() != inp.stride()
+            ):
+                raise ValueError(
+                    "allreduce_output must match input shape, dtype, device, "
+                    "and stride"
+                )
+            allreduce_out_ptr = int(allreduce_output.data_ptr())
+
+        reg = 0 if registered else self._pool["input"].data_ptr
+        reg_bytes = 0 if registered else self._pool["input"].max_size
+        ops.fused_allreduce_rmsnorm_quant_per_group_weight_bias_1(
+            self._ptr,
+            inp,
+            res_inp,
+            res_out,
+            out,
+            scale_out,
+            w,
+            eps,
+            group_size,
+            reg,
+            reg_bytes,
+            use_1stage,
+            bf16_ptr,
+            allreduce_out_ptr,
         )
         if emit_bf16:
             return out, res_out, scale_out, bf16_out
@@ -1924,6 +2039,8 @@ class CustomAllreduce:
         group_size: int = 128,
         use_1stage: bool = False,
         emit_bf16: bool = False,
+        transpose_scale: bool = False,
+        allreduce_output: torch.Tensor | None = None,
     ):
         if self.disabled or not self.should_custom_ar(input):
             return None
@@ -1938,16 +2055,25 @@ class CustomAllreduce:
                     registered=True,
                     use_1stage=use_1stage,
                     emit_bf16=emit_bf16,
+                    transpose_scale=transpose_scale,
+                    allreduce_output=allreduce_output,
                 )
             else:
                 K = input.shape[-1]
                 num_groups = K // group_size
                 dummy_out = torch.zeros(input.shape, dtype=fp8, device=input.device)
-                dummy_scale = torch.zeros(
-                    input.shape[:-1] + (num_groups,),
-                    dtype=torch.float32,
-                    device=input.device,
-                )
+                if transpose_scale:
+                    dummy_scale = torch.zeros(
+                        (num_groups, input.shape[0]),
+                        dtype=torch.float32,
+                        device=input.device,
+                    ).transpose(0, 1)
+                else:
+                    dummy_scale = torch.zeros(
+                        input.shape[:-1] + (num_groups,),
+                        dtype=torch.float32,
+                        device=input.device,
+                    )
                 if emit_bf16:
                     return (
                         dummy_out,
@@ -1966,6 +2092,8 @@ class CustomAllreduce:
                 registered=False,
                 use_1stage=use_1stage,
                 emit_bf16=emit_bf16,
+                transpose_scale=transpose_scale,
+                allreduce_output=allreduce_output,
             )
 
     def custom_fused_ar_rms_mxfp4_quant(

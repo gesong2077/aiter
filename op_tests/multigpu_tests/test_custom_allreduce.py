@@ -130,6 +130,14 @@ l_shape = [(2, 7168), (128, 8192)]
 
 parser = argparse.ArgumentParser(description="config input of test")
 parser.add_argument(
+    "-t",
+    "--tp-size",
+    type=int,
+    choices=[2, 4, 6, 8],
+    default=8,
+    help="tensor-parallel world size (default: 8)",
+)
+parser.add_argument(
     "-d",
     "--dtype",
     type=str,
@@ -170,7 +178,7 @@ if __name__ == "__main__":
     for dtype in l_dtype:
         for shape in l_shape:
             ret = test_allreduce_custom(
-                8,
+                args.tp_size,
                 1,
                 shape,
                 dtype,

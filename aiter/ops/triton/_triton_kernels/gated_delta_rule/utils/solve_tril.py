@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
 from ..gated_delta_rule_utils import (
     input_guard,
     autotune_cache_kwargs,
@@ -32,6 +34,7 @@ assert FLA_TRIL_PRECISION in [
 DOT_PRECISION_AUTOTUNE_LIST = (
     ["ieee"] if not IS_TMA_SUPPORTED else list({"ieee", FLA_TRIL_PRECISION})
 )
+_ON_GFX1201 = get_arch() == "gfx1201"
 
 
 @triton.heuristics(
@@ -289,7 +292,14 @@ def merge_16x16_to_32x32_inverse_kernel(
             for num_stages in [2, 3, 4, 5]
             for DOT_PRECISION in DOT_PRECISION_AUTOTUNE_LIST
         ],
-        triton.Config({"DOT_PRECISION": "ieee"}, num_warps=4, num_stages=3),
+        # Offline gfx1201 tuning for Qwen's long-sequence split path. Keep a
+        # singleton production config when autotune is disabled so there is no
+        # per-launch Python Autotuner dispatch overhead.
+        triton.Config(
+            {"DOT_PRECISION": "ieee"},
+            num_warps=2 if _ON_GFX1201 else 4,
+            num_stages=4 if _ON_GFX1201 else 3,
+        ),
     ),
     key=["H", "BT", "IS_VARLEN"],
     **autotune_cache_kwargs,

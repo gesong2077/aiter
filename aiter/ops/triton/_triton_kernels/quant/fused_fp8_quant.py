@@ -40,6 +40,57 @@ def _fp8_quant_op(
 
 
 @triton.jit
+def _fused_sigmoid_mul_fp8_group_quant_kernel(
+    X,
+    Gate,
+    Y_quant,
+    Scales,
+    numel,
+    GROUP_SIZE: tl.constexpr,
+    EPS: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Exact BF16 sigmoid-gate epilogue followed by group FP8 quant.
+
+    One program owns one contiguous quantization group.  Keeping the group as
+    the launch unit gives the batch-one Qwen attention path 24 independent
+    workgroups instead of putting the complete 3072-wide row in one workgroup.
+
+    The explicit conversion back to X's element type is intentional.  The
+    unfused vLLM graph materializes ``x * sigmoid(gate)`` as BF16 before the
+    native group-quant kernel reads it.  Quantizing the FP32 product directly
+    changes both the scale and values around FP8 rounding boundaries.
+    """
+    group_id = tl.program_id(0)
+    offsets = group_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+    mask = offsets < numel
+
+    x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(Gate + offsets, mask=mask, other=0.0).to(tl.float32)
+    gated = x * tl.sigmoid(gate)
+    gated = gated.to(X.dtype.element_ty).to(tl.float32)
+
+    # Python float scalar arguments otherwise infer f64 on gfx1201.  Pin the
+    # complete scale/quant path to f32; gfx1201 cannot lower f64 -> FP8.
+    eps_f32 = tl.full((), EPS, tl.float32)
+    fp8_min_f32 = tl.full((), FP8_MIN, tl.float32)
+    fp8_max_f32 = tl.full((), FP8_MAX, tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(gated), axis=0), eps_f32)
+    # Keep FP8_MAX compile-time so Triton folds the same reciprocal as the
+    # native kernel. ``absmax`` is explicitly f32, so the result remains f32.
+    scale = (absmax / FP8_MAX).to(tl.float32)
+    quant = tl.clamp(gated / scale, fp8_min_f32, fp8_max_f32)
+
+    tl.store(
+        Y_quant + offsets,
+        quant.to(Y_quant.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(Scales + group_id, scale)
+
+
+@triton.jit
 def _fused_rms_fp8_per_tensor_static_quant_kernel(
     inp1_ptr,
     weight1_ptr,
@@ -899,3 +950,219 @@ def _fused_silu_mul_fp8_per_tensor_static_quant_kernel(
         quant_fp8_out.to(out_fp8_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+
+@triton.heuristics(
+    {
+        "HAS_BIAS": lambda args: args["B"] is not None,
+        "HAS_Z": lambda args: args["Z"] is not None,
+    }
+)
+@triton.jit
+def _fused_rms_gated_fp8_group_quant_kernel(
+    X,
+    W,
+    B,
+    Z,
+    Y_quant,
+    Scales,
+    stride_x_row,
+    stride_z_row,
+    stride_y_row,
+    stride_s_row,
+    stride_s_g,
+    M,
+    N: tl.constexpr,
+    eps,
+    RMS_TILE: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_Z: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+    FP8_MIN_SCALING_FACTOR: tl.constexpr,
+    ROUND_OUTPUT_TO_INPUT_DTYPE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+):
+    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
+    row_mask_1d = rows < M
+
+    # --- Full-row RMS: accumulate sum of squares in float32 ---
+    sumsq = tl.zeros([ROWS_PER_BLOCK], dtype=tl.float32)
+    off = 0
+    while off < N:
+        cols = tl.arange(0, RMS_TILE) + off
+        col_mask = cols < N
+        mask = row_mask_1d[:, None] & col_mask[None, :]
+        row_offsets = rows[:, None] * stride_x_row
+        col_offsets = cols[None, :]
+        X_base = X + row_offsets + col_offsets
+        x = tl.load(X_base, mask=mask, other=0.0).to(tl.float32)
+        if HAS_Z and not NORM_BEFORE_GATE:
+            Z_base = Z + rows[:, None] * stride_z_row + col_offsets
+            z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
+            if ACTIVATION == "swish" or ACTIVATION == "silu":
+                x *= z * tl.sigmoid(z)
+            elif ACTIVATION == "sigmoid":
+                x *= tl.sigmoid(z)
+        xbar = tl.where(mask, x, 0.0)
+        sumsq += tl.sum(xbar * xbar, axis=1)
+        off += RMS_TILE
+
+    var = sumsq / N
+    rstd = tl.rsqrt(var + eps)
+
+    # --- Per-group: normalize (when NORM_BEFORE_GATE), linear, optional gate, FP8 ---
+    for g in range(NUM_GROUPS):
+        col0 = g * GROUP_SIZE
+        cols = tl.arange(0, BLOCK_G) + col0
+        col_mask = cols < N
+        mask = row_mask_1d[:, None] & col_mask[None, :]
+        row_offsets = rows[:, None] * stride_x_row
+        col_offsets = cols[None, :]
+        X_base = X + row_offsets + col_offsets
+        x = tl.load(X_base, mask=mask, other=0.0).to(tl.float32)
+
+        if HAS_Z and not NORM_BEFORE_GATE:
+            Z_base = Z + rows[:, None] * stride_z_row + col_offsets
+            z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
+            if ACTIVATION == "swish" or ACTIVATION == "silu":
+                x *= z * tl.sigmoid(z)
+            elif ACTIVATION == "sigmoid":
+                x *= tl.sigmoid(z)
+
+        x_hat = x * rstd[:, None]
+
+        w_mask = cols < N
+        w = tl.load(W + cols, mask=w_mask, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            b = tl.load(B + cols, mask=w_mask, other=0.0).to(tl.float32)
+            y = x_hat * w[None, :] + b[None, :]
+        else:
+            y = x_hat * w[None, :]
+
+        if HAS_Z and NORM_BEFORE_GATE:
+            Z_base = Z + rows[:, None] * stride_z_row + col_offsets
+            z = tl.load(Z_base, mask=mask, other=0.0).to(tl.float32)
+            if ACTIVATION == "swish" or ACTIVATION == "silu":
+                y *= z * tl.sigmoid(z)
+            elif ACTIVATION == "sigmoid":
+                y *= tl.sigmoid(z)
+
+        if ROUND_OUTPUT_TO_INPUT_DTYPE:
+            # Match an unfused RMSNormGated output tensor that is stored in
+            # the input dtype before the following FP8 quantizer reads it.
+            y = y.to(X.dtype.element_ty).to(tl.float32)
+
+        abs_y = tl.where(mask, tl.abs(y), 0.0)
+        absmax = tl.max(abs_y, axis=1)
+        scales_raw = absmax / FP8_MAX
+        if USE_UE8M0:
+            scales_raw = tl.exp2(tl.ceil(tl.log2(scales_raw)))
+        scales = tl.maximum(scales_raw, FP8_MIN_SCALING_FACTOR)
+
+        y_scaled = y / scales[:, None]
+        y_quant = tl.maximum(tl.minimum(y_scaled, FP8_MAX), FP8_MIN)
+
+        Y_base = Y_quant + rows[:, None] * stride_y_row + col_offsets
+        tl.store(Y_base, y_quant.to(Y_quant.dtype.element_ty), mask=mask)
+
+        S_ptr = Scales + rows * stride_s_row + g * stride_s_g
+        tl.store(S_ptr, scales, mask=row_mask_1d)
+
+
+@triton.jit
+def _fused_rms_gated_fp8_group_quant_strided_z_kernel(
+    X,
+    W,
+    Z,
+    Y_quant,
+    Scales,
+    stride_x_row,
+    stride_z_token,
+    stride_z_head,
+    stride_y_row,
+    stride_s_row,
+    M,
+    N: tl.constexpr,
+    eps,
+    RMS_TILE: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_MIN_SCALING_FACTOR: tl.constexpr,
+):
+    """Qwen GDN gated-RMSNorm quant without flattening its strided gate.
+
+    ``X`` remains the ordinary contiguous ``[tokens * heads, head_dim]``
+    input. ``Z`` is addressed as ``[tokens, heads, head_dim]`` so a view into
+    the fused QKVZ projection does not need a device-to-device clone first.
+    This kernel deliberately implements only the validated Qwen ordering:
+    RMSNorm(x) * weight * SiLU(z), BF16 rounding, then one FP8 scale per head.
+    The Python wrapper applies the gfx1201 and exact-shape capability guard.
+    """
+    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
+    row_mask_1d = rows < M
+    tokens = rows // NUM_HEADS
+    heads = rows - tokens * NUM_HEADS
+    z_row_offsets = (
+        tokens[:, None] * stride_z_token + heads[:, None] * stride_z_head
+    )
+
+    sumsq = tl.zeros([ROWS_PER_BLOCK], dtype=tl.float32)
+    off = 0
+    while off < N:
+        cols = tl.arange(0, RMS_TILE) + off
+        col_mask = cols < N
+        mask = row_mask_1d[:, None] & col_mask[None, :]
+        x = tl.load(
+            X + rows[:, None] * stride_x_row + cols[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        xbar = tl.where(mask, x, 0.0)
+        sumsq += tl.sum(xbar * xbar, axis=1)
+        off += RMS_TILE
+
+    rstd = tl.rsqrt(sumsq / N + eps)
+    cols = tl.arange(0, N)
+    mask = row_mask_1d[:, None] & (cols[None, :] < N)
+    x = tl.load(
+        X + rows[:, None] * stride_x_row + cols[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    weight = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
+    y = x * rstd[:, None] * weight[None, :]
+    z = tl.load(
+        Z + z_row_offsets + cols[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    y *= z * tl.sigmoid(z)
+
+    # The unfused vLLM graph stores the gated output as BF16 before native
+    # group quantization. Preserve that exact rounding point.
+    y = y.to(X.dtype.element_ty).to(tl.float32)
+    absmax = tl.max(tl.where(mask, tl.abs(y), 0.0), axis=1)
+    scale = tl.maximum(absmax / FP8_MAX, FP8_MIN_SCALING_FACTOR)
+    quant = tl.maximum(tl.minimum(y / scale[:, None], FP8_MAX), FP8_MIN)
+    tl.store(
+        Y_quant + rows[:, None] * stride_y_row + cols[None, :],
+        quant.to(Y_quant.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(Scales + rows * stride_s_row, scale, mask=row_mask_1d)

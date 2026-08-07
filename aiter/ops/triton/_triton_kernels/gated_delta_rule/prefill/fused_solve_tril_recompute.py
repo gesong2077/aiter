@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
 from ..gated_delta_rule_utils import (
     IS_AMD,
     autotune_cache_kwargs,
@@ -39,6 +41,7 @@ _SOLVE_TRIL_RECOMPUTE_VARLEN_USE_SPLIT = os.environ.get(
 _SOLVE_TRIL_RECOMPUTE_FORCE = os.environ.get(
     "AITER_SOLVE_TRIL_RECOMPUTE_FORCE", ""
 ).lower()  # "", "fused", "split"
+_ON_GFX1201 = get_arch() == "gfx1201"
 
 
 if IS_AMD:
@@ -418,7 +421,7 @@ else:
     ]
 
 _RECOMPUTE_WU_HM_DEFAULT_CONFIG = triton.Config(
-    {"BK": 64, "BV": 64}, num_warps=2, num_stages=2
+    {"BK": 64, "BV": 64}, num_warps=4 if _ON_GFX1201 else 2, num_stages=2
 )
 
 

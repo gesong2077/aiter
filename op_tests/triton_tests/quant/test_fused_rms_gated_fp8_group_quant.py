@@ -9,6 +9,7 @@ import torch
 
 from aiter.ops.triton.quant import (
     fused_rms_gated_fp8_group_quant,
+    fused_rms_gated_fp8_group_quant_strided_z,
     get_fp8_min_max_bounds,
 )
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
@@ -245,3 +246,74 @@ def test_fused_rms_gated_fp8_group_quant_group_size_errors():
         fused_rms_gated_fp8_group_quant(x, w, b, z, 1e-5, group_size=48)
     with pytest.raises(ValueError, match="positive"):
         fused_rms_gated_fp8_group_quant(x, w, b, z, 1e-5, group_size=0)
+
+
+@cuda_ok
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_gfx1201_strided_z_matches_prepared_gate(tokens: int):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx1201":
+        pytest.skip("the strided-z specialization is intentionally gfx1201-only")
+
+    torch.manual_seed(1201 + tokens)
+    heads, head_dim, projection_width = 24, 128, 8192
+    x = torch.randn(
+        tokens * heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    projection = torch.randn(
+        tokens,
+        projection_width,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    z = projection.as_strided(
+        (tokens, heads, head_dim),
+        (projection_width, head_dim, 1),
+    )
+    weight = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    fp8_dtype = get_fp8_e4m3_dtype()
+    fmin, fmax = get_fp8_min_max_bounds(fp8_dtype)
+    kwargs = {
+        "out_dtype": fp8_dtype,
+        "fp8_min": fmin,
+        "fp8_max": fmax,
+        "fp8_min_scaling_factor": 1e-10 / fmax,
+    }
+
+    expected_q, expected_s = fused_rms_gated_fp8_group_quant(
+        x,
+        weight,
+        None,
+        z.contiguous().view(-1, head_dim),
+        1e-6,
+        norm_before_gate=True,
+        activation="silu",
+        group_size=head_dim,
+        round_output_to_input_dtype=True,
+        **kwargs,
+    )
+    actual_q, actual_s = fused_rms_gated_fp8_group_quant_strided_z(
+        x,
+        weight,
+        z,
+        1e-6,
+        **kwargs,
+    )
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_s, expected_s)
+
+
+@cuda_ok
+def test_gfx1201_strided_z_rejects_unmeasured_stride():
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx1201":
+        pytest.skip("the strided-z specialization is intentionally gfx1201-only")
+
+    x = torch.empty(24, 128, device="cuda", dtype=torch.bfloat16)
+    z = torch.empty(1, 24, 128, device="cuda", dtype=torch.bfloat16)
+    weight = torch.empty(128, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="Qwen TP2 QKVZ projection strides"):
+        fused_rms_gated_fp8_group_quant_strided_z(x, weight, z, 1e-6)

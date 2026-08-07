@@ -59,6 +59,42 @@ _GFX1201_DECODE_2D_MAX_SEQLEN = int(
 if _GFX1201_DECODE_2D_MAX_SEQLEN < 512:
     raise ValueError("AITER_GFX1201_DECODE_2D_MAX_SEQLEN must be at least 512")
 
+_GFX1201_DECODE_2D_WARPS = int(
+    os.getenv("AITER_GFX1201_DECODE_2D_WARPS", "8")
+)
+if _GFX1201_DECODE_2D_WARPS not in (2, 4, 8):
+    raise ValueError("AITER_GFX1201_DECODE_2D_WARPS must be 2, 4, or 8")
+
+_GFX1201_DECODE_2D_WAVES_PER_EU = int(
+    os.getenv("AITER_GFX1201_DECODE_2D_WAVES_PER_EU", "1")
+)
+if _GFX1201_DECODE_2D_WAVES_PER_EU not in (1, 2, 4):
+    raise ValueError(
+        "AITER_GFX1201_DECODE_2D_WAVES_PER_EU must be 1, 2, or 4"
+    )
+
+_GFX1201_DECODE_2D_TILE_SIZE = int(
+    os.getenv("AITER_GFX1201_DECODE_2D_TILE_SIZE", "64")
+)
+if _GFX1201_DECODE_2D_TILE_SIZE not in (32, 64, 128):
+    raise ValueError("AITER_GFX1201_DECODE_2D_TILE_SIZE must be 32, 64, or 128")
+
+_GFX1201_DECODE_HEAD512_ATTN_WARPS = int(
+    os.getenv("AITER_GFX1201_DECODE_HEAD512_ATTN_WARPS", "2")
+)
+if _GFX1201_DECODE_HEAD512_ATTN_WARPS not in (1, 2, 4, 8):
+    raise ValueError(
+        "AITER_GFX1201_DECODE_HEAD512_ATTN_WARPS must be 1, 2, 4, or 8"
+    )
+
+_GFX1201_DECODE_HEAD512_WAVES_PER_EU = int(
+    os.getenv("AITER_GFX1201_DECODE_HEAD512_WAVES_PER_EU", "2")
+)
+if _GFX1201_DECODE_HEAD512_WAVES_PER_EU not in (1, 2, 4):
+    raise ValueError(
+        "AITER_GFX1201_DECODE_HEAD512_WAVES_PER_EU must be 1, 2, or 4"
+    )
+
 _GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER = int(
     os.getenv("AITER_GFX1201_SHORT_QUERY_SPLIT_CU_MULTIPLIER", "2")
 )
@@ -124,8 +160,9 @@ def select_2d_config(
         if arch.name == "gfx1201" and head_size == 256:
             # Qwen decode exposes too few workgroups for its 256-wide heads;
             # eight warps improve workgroup-level parallelism on RDNA4.
-            num_stages_2d, num_warps = 1, 8
-            waves_per_eu = 1
+            num_stages_2d, num_warps = 1, _GFX1201_DECODE_2D_WARPS
+            waves_per_eu = _GFX1201_DECODE_2D_WAVES_PER_EU
+            TILE_SIZE = _GFX1201_DECODE_2D_TILE_SIZE
         elif arch.is_rdna:
             num_stages_2d, num_warps = 1, 4
         else:
@@ -211,6 +248,9 @@ def select_3d_config(
         # The q=1 decode and q=2..8 speculative-verification paths have the
         # same wide-head VGPR behavior on RDNA4.
         attn_warps = 4 if all_decode else _GFX1201_SHORT_QUERY_ATTN_WARPS
+    elif arch.name == "gfx1201" and head_size == 512 and all_decode:
+        attn_warps = _GFX1201_DECODE_HEAD512_ATTN_WARPS
+        waves_per_eu = _GFX1201_DECODE_HEAD512_WAVES_PER_EU
     if IS_DEVICE_ARCH_GFX12:
         attn_warps = 1
         TILE_SIZE = block_size

@@ -656,7 +656,8 @@ void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
                                              int64_t reg_ptr, int64_t reg_bytes,
                                              bool use_1stage,
                                              int64_t bf16_out_ptr,
-                                             bool transpose_scale)
+                                             bool transpose_scale,
+                                             int64_t allreduce_out_ptr)
 {
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
@@ -680,6 +681,10 @@ void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
     // GDN-style callers can keep an unquantized view without launching a
     // separate per-group quant kernel.
     void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
+    // Optional destination for the exact all-reduce result before residual
+    // addition. This is used by row-parallel output-buffer callers that also
+    // consume the same reduction through RMSNorm/quantization.
+    void* allreduce_out = reinterpret_cast<void*>(allreduce_out_ptr);
 
     switch(dtype)
     {
@@ -694,7 +699,9 @@ void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
             reinterpret_cast<float*>(scale_out.data_ptr()),
             reinterpret_cast<opus::bf16_t*>(w.data_ptr()),
             (float)eps, m, n, (int)group_size, use_1stage,
-            reinterpret_cast<opus::bf16_t*>(bf16_out), transpose_scale);
+            reinterpret_cast<opus::bf16_t*>(bf16_out),
+            transpose_scale,
+            reinterpret_cast<opus::bf16_t*>(allreduce_out));
         break;
     }
 #endif
@@ -708,13 +715,74 @@ void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
             reinterpret_cast<float*>(scale_out.data_ptr()),
             reinterpret_cast<opus::fp16_t*>(w.data_ptr()),
             (float)eps, m, n, (int)group_size, use_1stage,
-            reinterpret_cast<opus::fp16_t*>(bf16_out), transpose_scale);
+            reinterpret_cast<opus::fp16_t*>(bf16_out),
+            transpose_scale,
+            reinterpret_cast<opus::fp16_t*>(allreduce_out));
         break;
     }
     default:
         throw std::runtime_error(
             "fused_allreduce_rmsnorm_quant_per_group only supports float16 and bfloat16");
     }
+}
+
+void fused_allreduce_rmsnorm_quant_per_group_weight_bias_1(
+    fptr_t _fa,
+    const aiter_tensor_t& inp,
+    const aiter_tensor_t& res_inp,
+    const aiter_tensor_t& res_out,
+    const aiter_tensor_t& out,
+    const aiter_tensor_t& scale_out,
+    const aiter_tensor_t& w,
+    double eps,
+    int64_t group_size,
+    int64_t reg_ptr,
+    int64_t reg_bytes,
+    bool use_1stage,
+    int64_t bf16_out_ptr,
+    int64_t allreduce_out_ptr)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype         = inp.dtype();
+    int64_t numel      = inp.numel();
+    int n              = (int)w.numel();
+    if(n <= 0 || numel % n != 0)
+    {
+        throw std::runtime_error(
+            "weight-bias-1 fused kernel requires input numel divisible by weight numel");
+    }
+    int m = (int)(numel / n);
+    if(dtype != AITER_DTYPE_bf16 || w.dtype() != AITER_DTYPE_bf16)
+    {
+        throw std::runtime_error(
+            "weight-bias-1 fused kernel only supports BF16 input and weight");
+    }
+
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    void* inp_ptr = inp.data_ptr();
+    if(reg_ptr != 0)
+    {
+        _copy_input_to_registered_buffer(inp, m, n, stream, reg_ptr, reg_bytes);
+        inp_ptr = (void*)reg_ptr;
+    }
+
+    fa->dispatchFusedAllReduceRMSNormQuantPerGroupWeightBias1<
+        opus::bf16_t, fp8_type>(
+        stream,
+        reinterpret_cast<opus::bf16_t*>(inp_ptr),
+        reinterpret_cast<opus::bf16_t*>(res_inp.data_ptr()),
+        reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
+        reinterpret_cast<fp8_type*>(out.data_ptr()),
+        reinterpret_cast<float*>(scale_out.data_ptr()),
+        reinterpret_cast<opus::bf16_t*>(w.data_ptr()),
+        (float)eps,
+        m,
+        n,
+        (int)group_size,
+        use_1stage,
+        reinterpret_cast<opus::bf16_t*>(bf16_out_ptr),
+        reinterpret_cast<opus::bf16_t*>(allreduce_out_ptr));
 }
 
 void fused_allreduce_rmsnorm_mxfp4_quant(fptr_t _fa,

@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
 from ..gated_delta_rule_utils import (
     IS_NVIDIA_HOPPER,
     autotune_cache_kwargs,
@@ -23,6 +25,7 @@ from ..utils.op import exp
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+_ON_GFX1201 = get_arch() == "gfx1201"
 
 
 @triton.heuristics(
@@ -833,7 +836,12 @@ def chunk_fwd_o_opt(
             for BV in BKV_LIST
             for num_warps in NUM_WARPS
             for num_stages in [2, 3, 4]
-        ]
+        ],
+        default_config=(
+            triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=3)
+            if _ON_GFX1201
+            else None
+        ),
     ),
     key=["H", "K", "V", "BT", "IS_VARLEN"],
     **autotune_cache_kwargs,

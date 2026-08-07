@@ -112,7 +112,27 @@ void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
                                              int64_t reg_bytes,
                                              bool use_1stage,
                                              int64_t bf16_out_ptr = 0,
-                                             bool transpose_scale = false);
+                                             bool transpose_scale = false,
+                                             int64_t allreduce_out_ptr = 0);
+// Narrow, independent Gemma/Qwen decode specialization. It consumes the raw
+// BF16 checkpoint weight and applies the exact BF16(float(weight) + 1) gamma
+// conversion in the 1-stage epilogue. The generic entry point and ABI above
+// intentionally remain unchanged.
+void fused_allreduce_rmsnorm_quant_per_group_weight_bias_1(
+    fptr_t _fa,
+    const aiter_tensor_t& inp,
+    const aiter_tensor_t& res_inp,
+    const aiter_tensor_t& res_out,
+    const aiter_tensor_t& out,
+    const aiter_tensor_t& scale_out,
+    const aiter_tensor_t& w,
+    double eps,
+    int64_t group_size,
+    int64_t reg_ptr,
+    int64_t reg_bytes,
+    bool use_1stage,
+    int64_t bf16_out_ptr = 0,
+    int64_t allreduce_out_ptr = 0);
 void fused_allreduce_rmsnorm_mxfp4_quant(fptr_t _fa,
                                          const aiter_tensor_t& inp,
                                          const aiter_tensor_t& res_inp,

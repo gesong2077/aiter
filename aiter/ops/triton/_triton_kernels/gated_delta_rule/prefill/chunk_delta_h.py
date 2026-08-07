@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
 from ..utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -33,6 +35,7 @@ from ..gated_delta_rule_utils import (
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 # Workaround: AMD ROCm Triton compiler fails with num_stages=4 in stream pipeline
 NUM_STAGES_FWD = [2, 3] if IS_AMD else [2, 3, 4]
+_ON_GFX1201 = get_arch() == "gfx1201"
 
 
 @triton.heuristics(
@@ -1010,7 +1013,12 @@ def chunk_gated_delta_rule_fwd_h_opt(
             for num_warps in [2, 4]
             for num_stages in NUM_STAGES_FWD
             for BV in [16, 32, 64]
-        ]
+        ],
+        default_config=(
+            triton.Config({"BV": 32}, num_warps=4, num_stages=2)
+            if _ON_GFX1201
+            else None
+        ),
     ),
     key=["H", "K", "V", "BT", "IS_VARLEN"],
     use_cuda_graph=USE_CUDA_GRAPH,

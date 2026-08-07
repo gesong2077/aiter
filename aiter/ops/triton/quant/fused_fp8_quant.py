@@ -7,6 +7,9 @@ from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from aiter.ops.triton._triton_kernels.quant.fused_fp8_quant import (
     _fused_rms_fp8_per_tensor_static_quant_kernel,
     _fused_rms_fp8_group_quant_kernel,
+    _fused_rms_gated_fp8_group_quant_kernel,
+    _fused_rms_gated_fp8_group_quant_strided_z_kernel,
+    _fused_sigmoid_mul_fp8_group_quant_kernel,
     _fused_flatten_fp8_group_quant_kernel,
     _fused_reduce_act_mul_fp8_group_quant,
     _fused_reduce_rms_fp8_group_quant_kernel,
@@ -21,6 +24,78 @@ _LOGGER = AiterTritonLogger()
 
 
 fp8_dtype = aiter.dtypes.fp8
+
+
+def fused_sigmoid_mul_fp8_group_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    group_size: int = 128,
+    eps: float = 1e-10,
+    out_dtype: torch.dtype | None = None,
+    fp8_min: float | None = None,
+    fp8_max: float | None = None,
+    out_q: torch.Tensor | None = None,
+    out_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse ``BF16(x * sigmoid(gate))`` with dynamic FP8 group quant.
+
+    This is a deliberately narrow gfx1201/Qwen prototype.  Inputs must be
+    contiguous BF16 2D tensors with identical shape and a 3072-wide last
+    dimension; vLLM additionally keeps its compiler rewrite opt-in.  The
+    BF16 rounding point and scale floor match vLLM's native
+    ``per_token_group_fp8_quant`` chain.
+    """
+    if x.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
+        raise ValueError("x and gate must both be torch.bfloat16")
+    if x.ndim != 2 or gate.ndim != 2 or x.shape != gate.shape:
+        raise ValueError("x and gate must be 2D tensors with identical shape")
+    if not x.is_contiguous() or not gate.is_contiguous():
+        raise ValueError("x and gate must be contiguous")
+    if x.shape[-1] != 3072:
+        raise ValueError(
+            "fused_sigmoid_mul_fp8_group_quant is tuned only for Qwen TP2 "
+            f"width 3072, got {x.shape[-1]}"
+        )
+    if group_size != 128:
+        raise ValueError(f"only group_size=128 is supported, got {group_size}")
+
+    fp8_dtype_out = out_dtype if out_dtype is not None else get_fp8_e4m3_dtype()
+    if (fp8_min is None) != (fp8_max is None):
+        raise ValueError("fp8_min and fp8_max must be passed together")
+    if fp8_min is None:
+        fp8_min, fp8_max = get_fp8_min_max_bounds(fp8_dtype_out)
+
+    scale_shape = (x.shape[0], x.shape[1] // group_size)
+    if out_q is not None and (
+        out_q.shape != x.shape or out_q.dtype != fp8_dtype_out
+    ):
+        raise ValueError("out_q must match x.shape and the requested FP8 dtype")
+    if out_s is not None and (
+        out_s.shape != scale_shape or out_s.dtype != torch.float32
+    ):
+        raise ValueError("out_s must have shape [M, N // 128] and float32 dtype")
+    quant = out_q if out_q is not None else torch.empty_like(x, dtype=fp8_dtype_out)
+    scales = (
+        out_s
+        if out_s is not None
+        else torch.empty(scale_shape, dtype=torch.float32, device=x.device)
+    )
+    num_groups = x.numel() // group_size
+    _fused_sigmoid_mul_fp8_group_quant_kernel[(num_groups,)](
+        x,
+        gate,
+        quant,
+        scales,
+        x.numel(),
+        GROUP_SIZE=group_size,
+        EPS=eps,
+        FP8_MIN=fp8_min,
+        FP8_MAX=fp8_max,
+        num_warps=1,
+        num_stages=1,
+    )
+    return quant, scales
 
 
 def fused_rms_fp8_per_tensor_static_quant(
@@ -363,6 +438,12 @@ def _num_compute_units(device_id: int = 0) -> int:
     return int(torch.cuda.get_device_properties(device_id).multi_processor_count)
 
 
+@cache
+def _device_arch(device_id: int = 0) -> str:
+    props = torch.cuda.get_device_properties(device_id)
+    return getattr(props, "gcnArchName", "").split(":")[0]
+
+
 def calc_rows_per_block(M: int, device: torch.device) -> int:
     """Heuristic from vLLM ``input_quant_fp8.calc_rows_per_block`` (gated RMSNorm+FP8 launch)."""
     if device.type != "cuda":
@@ -510,6 +591,102 @@ def fused_rms_gated_fp8_group_quant(
         FP8_MIN_SCALING_FACTOR=fp8_min_scaling_factor,
         ACTIVATION=activation,
         num_warps=num_warps,
+    )
+    return x_quant, scales
+
+
+def fused_rms_gated_fp8_group_quant_strided_z(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor,
+    eps: float,
+    *,
+    out_dtype: torch.dtype | None = None,
+    fp8_min: float | None = None,
+    fp8_max: float | None = None,
+    fp8_min_scaling_factor: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """gfx1201 Qwen TP2 gated-RMSNorm quant consuming strided ``z``.
+
+    This narrow capability avoids flattening/cloning the QKVZ projection view.
+    The accepted contract is deliberately exact: BF16 contiguous
+    ``x=[tokens*24,128]``, BF16 ``z=[tokens,24,128]`` with strides
+    ``(8192,128,1)``, a contiguous BF16 128-wide weight, norm-before-SiLU gate,
+    one 128-element FP8 group and the materialized-BF16 rounding point.  Other
+    architectures and layouts must use :func:`fused_rms_gated_fp8_group_quant`.
+    """
+    if (
+        x.device.type != "cuda"
+        or z.device != x.device
+        or weight.device != x.device
+    ):
+        raise ValueError("x, z, and weight must be on the same CUDA/HIP device")
+    device_id = (
+        x.device.index
+        if x.device.index is not None
+        else torch.cuda.current_device()
+    )
+    arch = _device_arch(device_id)
+    if arch != "gfx1201":
+        raise ValueError(
+            "strided-z gated RMSNorm quant is validated only on gfx1201, "
+            f"found {arch or 'unknown architecture'}"
+        )
+    if x.dtype != torch.bfloat16 or not x.is_contiguous() or x.ndim != 2:
+        raise ValueError("x must be contiguous BF16 [tokens * 24, 128]")
+    if x.shape[1] != 128:
+        raise ValueError(f"expected x head dimension 128, got {x.shape[1]}")
+    if z.dtype != torch.bfloat16 or z.ndim != 3 or z.shape[1:] != (24, 128):
+        raise ValueError("z must be BF16 [tokens, 24, 128]")
+    if tuple(z.stride()) != (8192, 128, 1):
+        raise ValueError(
+            "z must retain the Qwen TP2 QKVZ projection strides "
+            f"(8192, 128, 1), got {tuple(z.stride())}"
+        )
+    if x.shape[0] != z.shape[0] * 24:
+        raise ValueError("x rows must equal z tokens * 24")
+    if (
+        weight.dtype != torch.bfloat16
+        or weight.shape != (128,)
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("weight must be contiguous BF16 [128]")
+
+    fp8_dtype_out = out_dtype if out_dtype is not None else get_fp8_e4m3_dtype()
+    if (fp8_min is None) != (fp8_max is None):
+        raise ValueError("fp8_min and fp8_max must be passed together")
+    if fp8_min is None:
+        fp8_min, fp8_max = get_fp8_min_max_bounds(fp8_dtype_out)
+    if fp8_min_scaling_factor is None:
+        fp8_min_scaling_factor = 1.0 / (fp8_max * 512.0)
+
+    rows = x.shape[0]
+    rows_per_block = calc_rows_per_block(rows, x.device)
+    x_quant = torch.empty_like(x, dtype=fp8_dtype_out)
+    scales = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    grid = (triton.cdiv(rows, rows_per_block),)
+    _fused_rms_gated_fp8_group_quant_strided_z_kernel[grid](
+        x,
+        weight,
+        z,
+        x_quant,
+        scales,
+        x.stride(0),
+        z.stride(0),
+        z.stride(1),
+        x_quant.stride(0),
+        scales.stride(0),
+        rows,
+        128,
+        eps,
+        RMS_TILE=128,
+        ROWS_PER_BLOCK=rows_per_block,
+        NUM_HEADS=24,
+        FP8_MIN=fp8_min,
+        FP8_MAX=fp8_max,
+        FP8_MIN_SCALING_FACTOR=fp8_min_scaling_factor,
+        num_warps=1,
+        num_stages=1,
     )
     return x_quant, scales
 
