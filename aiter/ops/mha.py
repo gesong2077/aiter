@@ -97,7 +97,10 @@ def cmdGenFunc_mha_fwd(
 
     blob_gen_cmd = [
         f"{CK_DIR}/example/ck_tile/01_fmha/generate.py -d fwd "
-        "--receipt 100 --filter {} --output_dir {{}}".format(filter),
+        "--receipt 100 --filter {} --output_dir {{}}{}".format(
+            filter,
+            "" if get_gfx().startswith("gfx9") else f" --targets {get_gfx()}",
+        ),
     ]
     return {
         "md_name": md_name,
