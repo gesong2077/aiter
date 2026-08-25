@@ -204,6 +204,16 @@ def is_skinny_default_shape(
     )
 
 
+def _supports_skinny_gemm(gfx: str) -> bool:
+    """The current HIP skinny kernels are Instinct-only.
+
+    custom_kernels.cu deliberately compiles an assertion stub for non-MI
+    targets.  Do not select that stub as the default (or from a stale tuned
+    table) on RDNA devices such as gfx1201.
+    """
+    return gfx == "gfx90a" or gfx.startswith("gfx94") or gfx == "gfx950"
+
+
 @functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,
@@ -238,6 +248,9 @@ def get_GEMM_A16W16_config(
             None,
         )
         if config is not None:
+            if config["libtype"] == "skinny" and not _supports_skinny_gemm(gfx):
+                config = None
+                continue
             if config["libtype"] == "flydsl":
                 if is_flydsl_available():
                     flydsl_config = aiter.ops.flydsl.gemm_kernels.get_flydsl_splitk_hgemm_kernel_params(
@@ -284,7 +297,9 @@ def get_GEMM_A16W16_config(
                 assert (
                     False
                 ), f"no solution for {M=} {N=} {K=} {dtype=} {bias=}, {scaleAB=}, {bpreshuffle=}"
-        elif is_skinny_default_shape(M, N, K, dtype, cu_num):
+        elif _supports_skinny_gemm(gfx) and is_skinny_default_shape(
+            M, N, K, dtype, cu_num
+        ):
             # soltype, solution_idx = 3, 2
             default_config["libtype"] = "skinny"
             default_config["solidx"] = 2

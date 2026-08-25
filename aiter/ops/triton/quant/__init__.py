@@ -6,6 +6,7 @@ from .fused_fp8_quant import (
     fused_rms_fp8_group_quant,
     fused_rms_fp8_per_tensor_static_quant,
     fused_rms_gated_fp8_group_quant,
+    fused_sigmoid_mul_fp8_group_quant,
     get_fp8_min_max_bounds,
 )
 from .fused_mxfp4_quant import (
@@ -57,6 +58,7 @@ __all__ = [
     "fused_rms_fp8_group_quant",
     "fused_rms_fp8_per_tensor_static_quant",
     "fused_rms_gated_fp8_group_quant",
+    "fused_sigmoid_mul_fp8_group_quant",
     # fused_mxfp4_quant.py exports
     "fused_rms_mxfp4_quant",
     # fused_mxfp8_quant.py exports

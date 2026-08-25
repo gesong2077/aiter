@@ -40,6 +40,45 @@ def _fp8_quant_op(
 
 
 @triton.jit
+def _fused_sigmoid_mul_fp8_group_quant_kernel(
+    X,
+    Gate,
+    Y_quant,
+    Scales,
+    numel,
+    GROUP_SIZE: tl.constexpr,
+    EPS: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """BF16 sigmoid gate followed by one FP8 scale per contiguous group."""
+    group_id = tl.program_id(0)
+    offsets = group_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+    mask = offsets < numel
+
+    x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(Gate + offsets, mask=mask, other=0.0).to(tl.float32)
+    gated = x * tl.sigmoid(gate)
+
+    # The unfused path stores the gated result as BF16 before the activation
+    # quantizer reads it. Preserve that rounding point exactly.
+    gated = gated.to(X.dtype.element_ty).to(tl.float32)
+
+    # Scalar Python floats otherwise infer f64 on gfx1201, which cannot lower
+    # f64 to FP8. Keep the complete scale path in f32.
+    eps_f32 = tl.full((), EPS, tl.float32)
+    fp8_min_f32 = tl.full((), FP8_MIN, tl.float32)
+    fp8_max_f32 = tl.full((), FP8_MAX, tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(gated), axis=0), eps_f32)
+    scale = (absmax * (1.0 / FP8_MAX)).to(tl.float32)
+    scale_recip = 1.0 / scale
+    quant = tl.clamp(gated * scale_recip, fp8_min_f32, fp8_max_f32)
+
+    tl.store(Y_quant + offsets, quant.to(Y_quant.dtype.element_ty), mask=mask)
+    tl.store(Scales + group_id, scale)
+
+
+@triton.jit
 def _fused_rms_fp8_per_tensor_static_quant_kernel(
     inp1_ptr,
     weight1_ptr,
@@ -204,6 +243,7 @@ def _fused_rms_fp8_group_quant_kernel(
     FP8_MAX: tl.constexpr,
     USE_UE8M0: tl.constexpr,
     FP8_MIN_SCALING_FACTOR: tl.constexpr,
+    ROUND_OUTPUT_TO_INPUT_DTYPE: tl.constexpr,
     ACTIVATION: tl.constexpr,
 ):
     """RMSNorm + FP8 row/group quant (classic) or gated RMSNorm + FP8 (vLLM-style).
@@ -293,14 +333,19 @@ def _fused_rms_fp8_group_quant_kernel(
                 elif ACTIVATION == "sigmoid":
                     y_el = y_el * tl.sigmoid(z_el)
 
+            if ROUND_OUTPUT_TO_INPUT_DTYPE:
+                # Match the unfused path, which materializes RMSNormGated in
+                # the input dtype before the following quantizer reads it.
+                y_el = y_el.to(X.dtype.element_ty).to(tl.float32)
+
             abs_y = tl.where(mask_g, tl.abs(y_el), 0.0)
             absmax = tl.max(abs_y, axis=1)
-            scales_raw = absmax / FP8_MAX
+            scales_raw = absmax * (1.0 / FP8_MAX)
             if USE_UE8M0:
                 scales_raw = tl.exp2(tl.ceil(tl.log2(scales_raw)))
             scales = tl.maximum(scales_raw, FP8_MIN_SCALING_FACTOR)
 
-            y_scaled = y_el / scales[:, None]
+            y_scaled = y_el * (1.0 / scales[:, None])
             y_q = tl.maximum(tl.minimum(y_scaled, FP8_MAX), FP8_MIN)
 
             Y_base = Y_quant + rows[:, None] * stride_y_row + col_offsets
@@ -340,6 +385,11 @@ def _fused_rms_fp8_group_quant_kernel(
                 norm1,
                 mask=mask1,
             )
+
+        if ROUND_OUTPUT_TO_INPUT_DTYPE:
+            # Match the unfused path, where RMSNorm materializes in the input
+            # dtype before the following dynamic group quantizer reads it.
+            norm1 = norm1.to(inp1_ptr.dtype.element_ty).to(tl.float32)
 
         out1_fp8_t, out1_block_scales = _fp8_quant_op(
             norm1, 1, BLOCK_SIZE_N, QUANT_BLOCK_SIZE, DTYPE_MAX, DTYPE_MIN

@@ -13,6 +13,7 @@ from aiter.ops.triton._triton_kernels.quant.fused_fp8_quant import (
     _fused_reduce_rms_fp8_group_quant_kernel,
     _fused_rms_fp8_group_quant_kernel,
     _fused_rms_fp8_per_tensor_static_quant_kernel,
+    _fused_sigmoid_mul_fp8_group_quant_kernel,
     _fused_silu_mul_fp8_per_tensor_static_quant_kernel,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
@@ -22,6 +23,76 @@ _LOGGER = AiterTritonLogger()
 
 
 fp8_dtype = aiter.dtypes.fp8
+
+
+def fused_sigmoid_mul_fp8_group_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    group_size: int = 128,
+    eps: float = 1e-10,
+    out_dtype: torch.dtype | None = None,
+    fp8_min: float | None = None,
+    fp8_max: float | None = None,
+    out_q: torch.Tensor | None = None,
+    out_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse BF16 ``x * sigmoid(gate)`` with dynamic FP8 group quant.
+
+    This gfx1201 Qwen specialization covers the TP4 and TP2 local attention
+    widths. It preserves the BF16 materialization point of the unfused path.
+    """
+    if x.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
+        raise ValueError("x and gate must both be torch.bfloat16")
+    if x.ndim != 2 or gate.ndim != 2 or x.shape != gate.shape:
+        raise ValueError("x and gate must be 2D tensors with identical shape")
+    if not x.is_contiguous() or not gate.is_contiguous():
+        raise ValueError("x and gate must be contiguous")
+    if x.shape[-1] not in (1536, 3072):
+        raise ValueError(
+            "fused_sigmoid_mul_fp8_group_quant supports Qwen TP4/TP2 widths "
+            f"1536 and 3072, got {x.shape[-1]}"
+        )
+    if group_size != 128:
+        raise ValueError(f"only group_size=128 is supported, got {group_size}")
+
+    fp8_dtype_out = out_dtype if out_dtype is not None else get_fp8_e4m3_dtype()
+    if (fp8_min is None) != (fp8_max is None):
+        raise ValueError("fp8_min and fp8_max must be passed together")
+    if fp8_min is None:
+        fp8_min, fp8_max = get_fp8_min_max_bounds(fp8_dtype_out)
+
+    scale_shape = (x.shape[0], x.shape[1] // group_size)
+    if out_q is not None and (
+        out_q.shape != x.shape or out_q.dtype != fp8_dtype_out
+    ):
+        raise ValueError("out_q must match x.shape and the requested FP8 dtype")
+    if out_s is not None and (
+        out_s.shape != scale_shape or out_s.dtype != torch.float32
+    ):
+        raise ValueError("out_s must have shape [M, N // 128] and float32 dtype")
+
+    quant = out_q if out_q is not None else torch.empty_like(x, dtype=fp8_dtype_out)
+    scales = (
+        out_s
+        if out_s is not None
+        else torch.empty(scale_shape, dtype=torch.float32, device=x.device)
+    )
+    num_groups = x.numel() // group_size
+    _fused_sigmoid_mul_fp8_group_quant_kernel[(num_groups,)](
+        x,
+        gate,
+        quant,
+        scales,
+        x.numel(),
+        GROUP_SIZE=group_size,
+        EPS=eps,
+        FP8_MIN=fp8_min,
+        FP8_MAX=fp8_max,
+        num_warps=1,
+        num_stages=1,
+    )
+    return quant, scales
 
 
 def fused_rms_fp8_per_tensor_static_quant(
@@ -173,6 +244,7 @@ def fused_rms_fp8_group_quant(
     res1=None,
     output_unquantized_inp1=False,
     transpose_scale=False,
+    round_output_to_input_dtype=False,
 ):
     """
     This op contains several steps:
@@ -338,6 +410,7 @@ def fused_rms_fp8_group_quant(
         FP8_MAX=DTYPE_MAX,
         USE_UE8M0=False,
         FP8_MIN_SCALING_FACTOR=1.0,
+        ROUND_OUTPUT_TO_INPUT_DTYPE=round_output_to_input_dtype,
         ACTIVATION="silu",
         num_warps=num_warps,
     )
@@ -393,6 +466,7 @@ def fused_rms_gated_fp8_group_quant(
     fp8_max: float | None = None,
     fp8_min_scaling_factor: float | None = None,
     group_size: int | None = None,
+    round_output_to_input_dtype: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated RMSNorm + FP8 quant; launches ``_fused_rms_fp8_group_quant_kernel`` with ``GATED_RMS_FP8=True``.
 
@@ -509,6 +583,7 @@ def fused_rms_gated_fp8_group_quant(
         FP8_MAX=fp8_max,
         USE_UE8M0=use_ue8m0,
         FP8_MIN_SCALING_FACTOR=fp8_min_scaling_factor,
+        ROUND_OUTPUT_TO_INPUT_DTYPE=round_output_to_input_dtype,
         ACTIVATION=activation,
         num_warps=num_warps,
     )

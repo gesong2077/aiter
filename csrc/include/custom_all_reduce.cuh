@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 #include "aiter_hip_common.h"
+#include "custom_all_reduce_arch.h"
 #include "hip_float8.h"
 #include "opus/opus.hpp"
 #include <hip/hip_bf16.h>
@@ -166,19 +167,37 @@ DINLINE void start_sync(const RankSignals& sg,
                         int rank)
 {
 #ifdef USE_ROCM
+#if AITER_CUSTOM_AR_GFX12 && !AITER_CUSTOM_AR_GFX12_SIGNAL_LANE_FENCE
+    // RDNA4 peer memory is not cache coherent across PCIe. Publish the
+    // producer's registered-buffer writes before any peer observes the start
+    // signal. The old relaxed/device-scope handshake can expose stale data.
+    __threadfence_system();
+#endif
     uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
     if(threadIdx.x < ngpus)
     {
+#if AITER_CUSTOM_AR_GFX12 && AITER_CUSTOM_AR_GFX12_SIGNAL_LANE_FENCE
+        __threadfence_system();
+#endif
         // simultaneously write to the corresponding flag of all ranks.
         // Latency = 1 p2p write
         __scoped_atomic_store_n(&sg.signals[threadIdx.x]->start[blockIdx.x][rank],
                                 flag,
+#if AITER_CUSTOM_AR_GFX12
+                                __ATOMIC_RELEASE,
+#else
                                 __ATOMIC_RELAXED,
+#endif
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
         while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
+#if AITER_CUSTOM_AR_GFX12
+                                     __ATOMIC_ACQUIRE,
+                                     __MEMORY_SCOPE_SYSTEM) < flag)
+#else
                                      __ATOMIC_RELAXED,
                                      __MEMORY_SCOPE_DEVICE) < flag)
+#endif
             ;
     }
     __syncthreads();
@@ -225,12 +244,21 @@ DINLINE void end_sync(const RankSignals& sg,
         // Latency = 1 p2p write
         __scoped_atomic_store_n(&sg.signals[threadIdx.x]->end[blockIdx.x][rank],
                                 flag,
+#if AITER_CUSTOM_AR_GFX12
+                                __ATOMIC_RELEASE,
+#else
                                 final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
+#endif
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
         while(__scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
+#if AITER_CUSTOM_AR_GFX12
+                                     __ATOMIC_ACQUIRE,
+                                     __MEMORY_SCOPE_SYSTEM) < flag)
+#else
                                      final_sync ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE,
                                      __MEMORY_SCOPE_DEVICE) < flag)
+#endif
             ;
     }
     __syncthreads();
