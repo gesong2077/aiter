@@ -73,6 +73,7 @@ def _flash_attn_forward(
     descale_v: Optional[torch.Tensor] = None,
     sink: Optional[torch.Tensor] = None,
     config: Optional[dict[str, any]] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int, int]:
 
     if bias is not None:
@@ -90,12 +91,22 @@ def _flash_attn_forward(
     FP8_MAX: tl.constexpr = torch.finfo(q.dtype).max
     is_varlen = True if cu_seqlens_q is not None else False
 
-    if IS_FP8:
-        o = torch.zeros(
-            (q.shape[:-1] + v.shape[-1:]), dtype=torch.float32, device=q.device
-        )
+    output_shape = q.shape[:-1] + v.shape[-1:]
+    if out is not None:
+        if out.shape != output_shape:
+            raise ValueError(
+                f"out has shape {tuple(out.shape)}, expected {tuple(output_shape)}"
+            )
+        if out.device != q.device:
+            raise ValueError(f"out must be on {q.device}, got {out.device}")
+    if out is not None and not IS_FP8:
+        o = out
+    elif IS_FP8:
+        # Preserve FP32 accumulation for FP8 inputs, then copy into a caller
+        # supplied output buffer in _FlashAttnVarlenFunc.
+        o = torch.zeros(output_shape, dtype=torch.float32, device=q.device)
     else:
-        o = torch.zeros((q.shape[:-1] + v.shape[-1:]), dtype=q.dtype, device=q.device)
+        o = torch.zeros(output_shape, dtype=q.dtype, device=q.device)
     if is_varlen:
         # Layout is thd.
         # q and k are [total_tokens, num_head, head_dim_qk].
@@ -622,6 +633,7 @@ class _FlashAttnVarlenFunc(torch.autograd.Function):
         is_grad_enabled,
         config=None,
     ):
+        out_buffer = out
         is_grad = is_grad_enabled and any(
             x is not None and x.requires_grad for x in [q, k, v, sink]
         )
@@ -652,6 +664,7 @@ class _FlashAttnVarlenFunc(torch.autograd.Function):
                 cu_seqlens_k=cu_seqlens_k,
                 sink=sink,
                 config=config,
+                out=out_buffer if head_size_og % 8 == 0 else None,
             )
         )
         if is_grad:
@@ -669,6 +682,9 @@ class _FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.bias = bias
             ctx.alibi_slopes = alibi_slopes
         out = out_padded[..., :head_size_og]
+        if out_buffer is not None and out.data_ptr() != out_buffer.data_ptr():
+            out_buffer.copy_(out)
+            out = out_buffer
 
         result = [out]
         if return_lse:
